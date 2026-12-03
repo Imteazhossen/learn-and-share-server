@@ -482,6 +482,249 @@ async function run() {
         sendError(res, error);
       }
     });
+    // =====================================================================
+//  LEARN&SHARE — MY AVAILABILITY PAGE  (BACKEND, copy-paste only)
+// =====================================================================
+//  Paste in 2 places:
+//    PART A -> classes: ABOVE run()   (next to your ProfileValidator code)
+//    PART B -> routes : INSIDE run(), right AFTER your profile routes
+//
+//  This code re-uses things you already have from the profile page:
+//    - usersCollection, HttpError
+//    - getEmail and sendError (defined inside run() in the profile routes)
+//
+//  HOW IT IS SAVED (inside the student's document in "users"):
+//    availability: {
+//      teach: { sat: [ { start: "18:00", end: "20:00" } ], sun: [], mon: [], tue: [], wed: [], thu: [], fri: [] },
+//      learn: { ...same shape... },
+//      sessionLength: 60,        // preferred minutes per session
+//      mode: "Online",           // Online | In-person | Both
+//      note: "Prefer evenings",  // optional message
+//      timezone: "Asia/Dhaka",
+//      updatedAt: Date
+//    }
+//    teach = times I can GIVE tuition   |   learn = times I can TAKE tuition
+//    Times are 24-hour "HH:MM" text (easy to sort and compare).
+//
+//  OOP / SOLID used here:
+//    - AvailabilityValidator : ONLY checks and cleans data (single job)
+//    - AvailabilityService   : ONLY talks to the database (single job)
+//    - Routes                : ONLY receive the request and send the answer
+// =====================================================================
+
+
+// =====================================================================
+//  PART A — CLASSES  (above run())
+// =====================================================================
+
+// ---------------------------------------------------------------------
+// AvailabilityValidator: checks what the browser sent and cleans it
+// ---------------------------------------------------------------------
+class AvailabilityValidator {
+  // Bangladesh week: Saturday first
+  static DAYS = ['sat', 'sun', 'mon', 'tue', 'wed', 'thu', 'fri'];
+  static DAY_NAMES = {
+    sat: 'Saturday', sun: 'Sunday', mon: 'Monday', tue: 'Tuesday',
+    wed: 'Wednesday', thu: 'Thursday', fri: 'Friday',
+  };
+  static SIDES = { teach: 'Giving tuition', learn: 'Taking tuition' };
+
+  // Must match the lists in MyAvailability.jsx
+  static SESSION_LENGTHS = [30, 45, 60, 90, 120];
+  static MODES = ['Online', 'In-person', 'Both'];
+
+  static MAX_SLOTS_PER_DAY = 4;
+  static MIN_MINUTES = 30;   // shortest time window
+  static EARLIEST = 5 * 60;  // 05:00
+  static LATEST = 23 * 60 + 59; // 23:59
+  static MAX_NOTE = 200;
+
+  // "18:30" -> 1110 (minutes since midnight). Returns null if the text is not a time.
+  static toMinutes(value) {
+    const match = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(typeof value === 'string' ? value.trim() : '');
+    return match ? Number(match[1]) * 60 + Number(match[2]) : null;
+  }
+
+  // Checks ONE side (teach or learn): 7 days, each with a list of time windows
+  static cleanSide(sideKey, input, errors) {
+    const label = AvailabilityValidator.SIDES[sideKey];
+    const result = {};
+
+    for (const day of AvailabilityValidator.DAYS) {
+      const dayName = AvailabilityValidator.DAY_NAMES[day];
+      const raw = Array.isArray(input?.[day]) ? input[day] : [];
+
+      if (raw.length > AvailabilityValidator.MAX_SLOTS_PER_DAY) {
+        errors.push(`${label} - ${dayName}: at most ${AvailabilityValidator.MAX_SLOTS_PER_DAY} time windows per day.`);
+      }
+
+      // 1) Check every window on its own
+      const slots = [];
+      for (const item of raw.slice(0, AvailabilityValidator.MAX_SLOTS_PER_DAY)) {
+        const start = AvailabilityValidator.toMinutes(item?.start);
+        const end = AvailabilityValidator.toMinutes(item?.end);
+
+        if (start === null || end === null) {
+          errors.push(`${label} - ${dayName}: time must look like 18:30.`);
+          continue;
+        }
+        if (start < AvailabilityValidator.EARLIEST || end > AvailabilityValidator.LATEST) {
+          errors.push(`${label} - ${dayName}: times must be between 5:00 AM and 11:59 PM.`);
+          continue;
+        }
+        if (end - start < AvailabilityValidator.MIN_MINUTES) {
+          errors.push(`${label} - ${dayName}: each window must be at least ${AvailabilityValidator.MIN_MINUTES} minutes.`);
+          continue;
+        }
+        slots.push({ start: item.start.trim(), end: item.end.trim(), s: start, e: end });
+      }
+
+      // 2) Sort by start time and make sure windows do not overlap
+      slots.sort((a, b) => a.s - b.s);
+      for (let i = 1; i < slots.length; i += 1) {
+        if (slots[i].s < slots[i - 1].e) {
+          errors.push(`${label} - ${dayName}: time windows overlap.`);
+          break;
+        }
+      }
+
+      result[day] = slots.map(({ start, end }) => ({ start, end }));
+    }
+    return result;
+  }
+
+  // Checks the whole form
+  static validate(body = {}) {
+    const errors = [];
+
+    const teach = AvailabilityValidator.cleanSide('teach', body?.teach, errors);
+    const learn = AvailabilityValidator.cleanSide('learn', body?.learn, errors);
+
+    const sessionLength = Number(body?.sessionLength ?? 60);
+    if (!AvailabilityValidator.SESSION_LENGTHS.includes(sessionLength)) {
+      errors.push(`Session length must be one of: ${AvailabilityValidator.SESSION_LENGTHS.join(', ')} minutes.`);
+    }
+
+    const mode = typeof body?.mode === 'string' && body.mode.trim() ? body.mode.trim() : 'Online';
+    if (!AvailabilityValidator.MODES.includes(mode)) errors.push('Mode must be Online, In-person or Both.');
+
+    const note = typeof body?.note === 'string' ? body.note.trim() : '';
+    if (note.length > AvailabilityValidator.MAX_NOTE) {
+      errors.push(`Note can be at most ${AvailabilityValidator.MAX_NOTE} characters.`);
+    }
+
+    return { errors, data: { teach, learn, sessionLength, mode, note, timezone: 'Asia/Dhaka' } };
+  }
+}
+
+// ---------------------------------------------------------------------
+// AvailabilityService: all database work for the availability page
+// ---------------------------------------------------------------------
+class AvailabilityService {
+  constructor(usersCollection) {
+    this.users = usersCollection;
+  }
+
+  // 7 empty days: { sat: [], sun: [], ... }
+  static emptyDays() {
+    return Object.fromEntries(AvailabilityValidator.DAYS.map((day) => [day, []]));
+  }
+
+  // Always gives back a COMPLETE object, even for users who never saved anything
+  normalize(stored) {
+    const side = (input) =>
+      Object.fromEntries(
+        AvailabilityValidator.DAYS.map((day) => [day, Array.isArray(input?.[day]) ? input[day] : []])
+      );
+
+    return {
+      teach: side(stored?.teach),
+      learn: side(stored?.learn),
+      sessionLength: AvailabilityValidator.SESSION_LENGTHS.includes(Number(stored?.sessionLength))
+        ? Number(stored.sessionLength)
+        : 60,
+      mode: AvailabilityValidator.MODES.includes(stored?.mode) ? stored.mode : 'Online',
+      note: typeof stored?.note === 'string' ? stored.note : '',
+      timezone: 'Asia/Dhaka',
+      updatedAt: stored?.updatedAt ?? null,
+    };
+  }
+
+  async getUser(email) {
+    if (!email) throw new HttpError(400, 'A valid email is required.');
+    const user = await this.users.findOne({ email });
+    if (!user) throw new HttpError(404, 'User not found.');
+    return user;
+  }
+
+  // GET
+  async getAvailability(email) {
+    const user = await this.getUser(email);
+    return this.normalize(user?.availability);
+  }
+
+  // PUT: replaces the whole availability with the cleaned data
+  async saveAvailability(email, body) {
+    await this.getUser(email); // makes sure the user really exists
+
+    const { errors, data } = AvailabilityValidator.validate(body);
+    if (errors.length > 0) throw new HttpError(400, errors.join(' '));
+
+    const availability = { ...data, updatedAt: new Date() };
+    await this.users.updateOne({ email }, { $set: { availability } });
+    return this.normalize(availability);
+  }
+
+  // DELETE: back to "nothing set"
+  async resetAvailability(email) {
+    await this.getUser(email);
+
+    const availability = {
+      teach: AvailabilityService.emptyDays(),
+      learn: AvailabilityService.emptyDays(),
+      sessionLength: 60,
+      mode: 'Online',
+      note: '',
+      timezone: 'Asia/Dhaka',
+      updatedAt: new Date(),
+    };
+    await this.users.updateOne({ email }, { $set: { availability } });
+    return this.normalize(availability);
+  }
+}
+
+
+// =====================================================================
+//  PART B — ROUTES  (inside run(), right after your profile routes)
+// =====================================================================
+const availabilityService = new AvailabilityService(usersCollection);
+
+// GET /availability/:email  -> my availability (always a complete object)
+app.get('/availability/:email', async (req, res) => {
+  try {
+    res.send(await availabilityService.getAvailability(getEmail(req)));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// PUT /availability/:email  -> save my availability
+app.put('/availability/:email', async (req, res) => {
+  try {
+    res.send(await availabilityService.saveAvailability(getEmail(req), req?.body));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// DELETE /availability/:email  -> clear everything
+app.delete('/availability/:email', async (req, res) => {
+  try {
+    res.send(await availabilityService.resetAvailability(getEmail(req)));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
 
     // =================================================================
     //  SERVER START

@@ -726,6 +726,837 @@ app.delete('/availability/:email', async (req, res) => {
   }
 });
 
+
+
+// =====================================================================
+//  LEARN&SHARE — SESSION REQUEST + MY SESSIONS  (BACKEND, copy-paste only)
+// =====================================================================
+//  Paste in 3 places:
+//    PART 1 -> collections: INSIDE run(), next to usersCollection
+//    PART 2 -> classes    : ABOVE run()  (next to your other classes)
+//    PART 3 -> routes     : INSIDE run(), right AFTER your profile routes
+//
+//  This code re-uses things you already have:
+//    usersCollection, HttpError, getEmail, sendError
+//    (HttpError is above run(); getEmail and sendError are inside run()
+//     in your profile routes.)
+//
+//  WHAT IS SAVED
+//  -------------
+//  Collection "sessions" (one document per session request):
+//    id, learnerEmail, learnerName, learnerGender, teacherEmail, teacherName, teacherGender,
+//    topic, objectives, date "YYYY-MM-DD", startTime "HH:MM", durationMinutes, mode,
+//    requested { date, startTime }   <- what the learner first asked for
+//    status    : pending | accepted | rejected | cancelled | completed
+//    meeting   : { link, location, note }   <- written by the teacher on accept
+//    statusReason, withinAvailability, creditCost (5), creditReward (10), settled,
+//    statusHistory [ { status, at, by } ], createdAt, updatedAt
+//  Collection "notifications":
+//    id, to (email), type, title, message, sessionId, read, createdAt
+//  Collection "users" is only READ (students list) and its "credits" field
+//  is changed when a session is completed.
+//
+//  CREDIT RULES (from your requirements)
+//    - The learner pays 5 credits, the teacher earns 10 credits.
+//    - Credits move only when the teacher marks the session COMPLETED.
+//    - While a request is pending/accepted, the learner's 5 credits are
+//      "reserved", so the same credits cannot be promised twice.
+//
+//  TIME: all dates/times are Bangladesh Time (GMT+6).
+//
+//  OOP / SOLID used here:
+//    - SessionValidator          : ONLY checks and cleans data
+//    - SessionAction (parent) -> Accept / Reject / Cancel / Complete (children)
+//        POLYMORPHISM: the service just calls action.apply(...). Each child
+//        knows its own rules, so there is no giant if/else chain.
+//    - NotificationService       : ONLY notifications
+//    - SessionService            : ONLY database work for sessions
+//    - Routes                    : ONLY receive the request and send the answer
+// =====================================================================
+
+
+// =====================================================================
+//  PART 1 — COLLECTIONS  (inside run(), next to usersCollection)
+// =====================================================================
+const sessionsCollection = db.collection('sessions');
+const notificationsCollection = db.collection('notifications');
+
+
+// =====================================================================
+//  PART 2 — CLASSES  (above run())
+// =====================================================================
+const { randomUUID: makeUuid } = require('crypto'); // unique ids for sessions / notifications
+
+// Makes text safe to use inside a regular expression
+const escapeRegexText = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+// ---------------------------------------------------------------------
+// SessionTime: small helpers for dates and times (Bangladesh Time)
+// ---------------------------------------------------------------------
+class SessionTime {
+  // "2026-12-10" + "18:30" -> a real Date (Invalid Date if the text is wrong)
+  static toStart(date, time) {
+    return new Date(`${date}T${time}:00+06:00`);
+  }
+
+  // "18:30" -> 1110 minutes after midnight. null if not a time.
+  static toMinutes(time) {
+    const match = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(typeof time === 'string' ? time : '');
+    return match ? Number(match[1]) * 60 + Number(match[2]) : null;
+  }
+
+  // Today's date in Bangladesh as "YYYY-MM-DD"
+  static todayBD() {
+    return new Date(Date.now() + 6 * 3600 * 1000).toISOString().slice(0, 10);
+  }
+
+  // "2026-12-10" -> "thu" (same keys as the availability page)
+  static dayKey(date) {
+    const [y, m, d] = String(date).split('-').map(Number);
+    return ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'][new Date(Date.UTC(y, m - 1, d)).getUTCDay()];
+  }
+
+  // Do two sessions on the same day overlap?
+  static overlaps(startA, durationA, startB, durationB) {
+    const a = SessionTime.toMinutes(startA);
+    const b = SessionTime.toMinutes(startB);
+    if (a === null || b === null) return false;
+    return a < b + durationB && b < a + durationA;
+  }
+}
+
+// ---------------------------------------------------------------------
+// SessionValidator: checks what the browser sent and cleans it
+// ---------------------------------------------------------------------
+class SessionValidator {
+  // Must match the lists in SessionRequest.jsx / MySessions.jsx
+  static DURATIONS = [30, 45, 60, 90, 120];
+  static MODES = ['Online', 'In-person'];
+  static CREDIT_COST = 5;     // learner pays
+  static CREDIT_REWARD = 10;  // teacher earns
+  static MAX_OPEN_REQUESTS = 5; // pending requests one learner may have
+  static MAX_DAYS_AHEAD = 60;
+
+  static text(value) {
+    return typeof value === 'string' ? value.trim() : '';
+  }
+
+  static cleanEmail(value) {
+    const email = SessionValidator.text(value).toLowerCase();
+    return email.includes('@') ? email : '';
+  }
+
+  // A link is optional, but if it exists it must start with http:// or https://
+  static cleanLink(value, label, errors) {
+    const link = SessionValidator.text(value);
+    if (!link) return '';
+    if (link.length > 200 || !/^https?:\/\/\S+$/i.test(link)) {
+      errors.push(`${label} must start with http:// or https://`);
+      return '';
+    }
+    return link;
+  }
+
+  // Checks date + time + duration (shared by "request" and "accept")
+  static checkSchedule({ date, startTime, durationMinutes }, errors, minMinutesFromNow) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      errors.push('Please choose a valid date.');
+      return;
+    }
+    const startMin = SessionTime.toMinutes(startTime);
+    if (startMin === null) {
+      errors.push('Please choose a valid start time.');
+      return;
+    }
+    if (startMin < 5 * 60 || startMin + durationMinutes > 24 * 60) {
+      errors.push('The session must be between 5:00 AM and midnight.');
+    }
+    if (!SessionValidator.DURATIONS.includes(durationMinutes)) {
+      errors.push(`Duration must be one of: ${SessionValidator.DURATIONS.join(', ')} minutes.`);
+    }
+
+    const start = SessionTime.toStart(date, startTime);
+    if (Number.isNaN(start.getTime())) {
+      errors.push('That date does not exist.');
+      return;
+    }
+    if (start.getTime() < Date.now() + minMinutesFromNow * 60 * 1000) {
+      errors.push(`Choose a time at least ${minMinutesFromNow} minutes from now.`);
+    }
+    if (start.getTime() > Date.now() + SessionValidator.MAX_DAYS_AHEAD * 24 * 3600 * 1000) {
+      errors.push(`You can plan at most ${SessionValidator.MAX_DAYS_AHEAD} days ahead.`);
+    }
+  }
+
+  // The learner's new request
+  static validateRequest(body = {}) {
+    const errors = [];
+    const teacherEmail = SessionValidator.cleanEmail(body?.teacherEmail);
+    const topic = SessionValidator.text(body?.topic);
+    const objectives = SessionValidator.text(body?.objectives);
+    const date = SessionValidator.text(body?.date);
+    const startTime = SessionValidator.text(body?.startTime);
+    const durationMinutes = Number(body?.durationMinutes ?? 60);
+    const mode = SessionValidator.text(body?.mode) || 'Online';
+
+    if (!teacherEmail) errors.push('Please choose a student to learn from.');
+    if (topic.length < 2 || topic.length > 60) errors.push('Topic must be 2 to 60 characters.');
+    if (objectives.length < 10 || objectives.length > 500) errors.push('Learning objectives must be 10 to 500 characters.');
+    if (!SessionValidator.MODES.includes(mode)) errors.push('Mode must be Online or In-person.');
+    SessionValidator.checkSchedule({ date, startTime, durationMinutes }, errors, 30);
+
+    return { errors, data: { teacherEmail, topic, objectives, date, startTime, durationMinutes, mode } };
+  }
+
+  // The teacher accepts: can keep or change the schedule, MUST give meeting info
+  static validateAccept(body = {}, session) {
+    const errors = [];
+    const date = SessionValidator.text(body?.date) || session.date;
+    const startTime = SessionValidator.text(body?.startTime) || session.startTime;
+    const durationMinutes = Number(body?.durationMinutes ?? session.durationMinutes);
+
+    SessionValidator.checkSchedule({ date, startTime, durationMinutes }, errors, 5);
+
+    const link = SessionValidator.cleanLink(body?.meetingLink, 'Meeting link', errors);
+    const location = SessionValidator.text(body?.meetingLocation);
+    const note = SessionValidator.text(body?.meetingNote);
+    if (location.length > 120) errors.push('Meeting place can be at most 120 characters.');
+    if (note.length > 200) errors.push('Meeting note can be at most 200 characters.');
+    if (!link && !location) errors.push('Add a meeting link (online) or a meeting place (in-person).');
+
+    return { errors, data: { date, startTime, durationMinutes, meeting: { link, location, note } } };
+  }
+
+  // Decline / cancel reason (optional)
+  static validateReason(body = {}) {
+    const reason = SessionValidator.text(body?.reason);
+    const errors = reason.length > 200 ? ['Reason can be at most 200 characters.'] : [];
+    return { errors, data: { reason } };
+  }
+}
+
+// ---------------------------------------------------------------------
+// NotificationService: creates and reads notifications
+// ---------------------------------------------------------------------
+class NotificationService {
+  constructor(notificationsCollection) {
+    this.notifications = notificationsCollection;
+  }
+
+  // Saves one notification for one person
+  async notify(to, { type, title, message, sessionId }) {
+    if (!to) return;
+    await this.notifications.insertOne({
+      id: makeUuid(),
+      to,
+      type,
+      title,
+      message,
+      sessionId: sessionId ?? null,
+      read: false,
+      createdAt: new Date(),
+    });
+  }
+
+  // Latest notifications + how many are unread
+  async list(email, limit = 30) {
+    if (!email) throw new HttpError(400, 'A valid email is required.');
+    const items = await this.notifications.find({ to: email }).sort({ createdAt: -1 }).limit(limit).toArray();
+    const unreadCount = await this.notifications.countDocuments({ to: email, read: false });
+    return { items, unreadCount };
+  }
+
+  async markRead(email, notificationId) {
+    await this.notifications.updateOne({ to: email, id: notificationId }, { $set: { read: true } });
+    return this.list(email);
+  }
+
+  async markAllRead(email) {
+    await this.notifications.updateMany({ to: email, read: false }, { $set: { read: true } });
+    return this.list(email);
+  }
+}
+
+// ---------------------------------------------------------------------
+// SessionAction (PARENT): one thing that can happen to a session.
+// Children: AcceptAction, RejectAction, CancelAction, CompleteAction.
+// ---------------------------------------------------------------------
+class SessionAction {
+  // actorRole = "teacher" | "learner" | "either"
+  constructor({ name, allowedStatuses, actorRole }) {
+    this.name = name;
+    this.allowedStatuses = allowedStatuses;
+    this.actorRole = actorRole;
+  }
+
+  // Is this person allowed to do this action?
+  checkActor(session, actorEmail) {
+    const isTeacher = session.teacherEmail === actorEmail;
+    const isLearner = session.learnerEmail === actorEmail;
+    if (!isTeacher && !isLearner) throw new HttpError(403, 'This is not your session.');
+    if (this.actorRole === 'teacher' && !isTeacher) throw new HttpError(403, 'Only the teacher can do this.');
+    if (this.actorRole === 'learner' && !isLearner) throw new HttpError(403, 'Only the learner can do this.');
+  }
+
+  // Can this action happen in the session's current status?
+  checkStatus(session) {
+    if (!this.allowedStatuses.includes(session.status)) {
+      throw new HttpError(409, `This session is already ${session.status}.`);
+    }
+  }
+
+  // Children must write this. It returns:
+  //   { status, set: {...extra fields}, notify: [{ to, type, title, message }], afterSave?: async () => {} }
+  async apply() {
+    throw new Error('apply() must be written in the child class.');
+  }
+}
+
+// TEACHER accepts: confirms schedule + adds meeting info
+class AcceptAction extends SessionAction {
+  constructor() {
+    super({ name: 'accept', allowedStatuses: ['pending'], actorRole: 'teacher' });
+  }
+
+  async apply({ session, body, service }) {
+    const { errors, data } = SessionValidator.validateAccept(body, session);
+    if (errors.length > 0) throw new HttpError(400, errors.join(' '));
+
+    // Neither person may be busy at that time
+    for (const who of [session.teacherEmail, session.learnerEmail]) {
+      const busy = await service.findConflict(who, data.date, data.startTime, data.durationMinutes, session.id);
+      if (busy) {
+        throw new HttpError(
+          409,
+          who === session.teacherEmail
+            ? 'You already have another session at that time.'
+            : `${session.learnerName} already has another session at that time.`
+        );
+      }
+    }
+
+    const changed = data.date !== session.date || data.startTime !== session.startTime;
+    return {
+      status: 'accepted',
+      set: {
+        date: data.date,
+        startTime: data.startTime,
+        durationMinutes: data.durationMinutes,
+        meeting: data.meeting,
+        statusReason: '',
+        respondedAt: new Date(),
+      },
+      notify: [
+        {
+          to: session.learnerEmail,
+          type: 'session_accepted',
+          title: 'Session accepted',
+          message: `${session.teacherName} accepted your "${session.topic}" session${changed ? ' (with a new time)' : ''}. Open it to see the schedule and meeting details.`,
+        },
+      ],
+    };
+  }
+}
+
+// TEACHER declines
+class RejectAction extends SessionAction {
+  constructor() {
+    super({ name: 'reject', allowedStatuses: ['pending'], actorRole: 'teacher' });
+  }
+
+  async apply({ session, body }) {
+    const { errors, data } = SessionValidator.validateReason(body);
+    if (errors.length > 0) throw new HttpError(400, errors.join(' '));
+
+    return {
+      status: 'rejected',
+      set: { statusReason: data.reason, respondedAt: new Date() },
+      notify: [
+        {
+          to: session.learnerEmail,
+          type: 'session_rejected',
+          title: 'Session declined',
+          message: `${session.teacherName} could not accept your "${session.topic}" request.${data.reason ? ` Reason: ${data.reason}` : ''}`,
+        },
+      ],
+    };
+  }
+}
+
+// EITHER person cancels (while pending or accepted)
+class CancelAction extends SessionAction {
+  constructor() {
+    super({ name: 'cancel', allowedStatuses: ['pending', 'accepted'], actorRole: 'either' });
+  }
+
+  async apply({ session, actorEmail, actorName, body }) {
+    const { errors, data } = SessionValidator.validateReason(body);
+    if (errors.length > 0) throw new HttpError(400, errors.join(' '));
+
+    const otherEmail = actorEmail === session.teacherEmail ? session.learnerEmail : session.teacherEmail;
+    return {
+      status: 'cancelled',
+      set: { statusReason: data.reason, cancelledAt: new Date() },
+      notify: [
+        {
+          to: otherEmail,
+          type: 'session_cancelled',
+          title: 'Session cancelled',
+          message: `${actorName} cancelled the "${session.topic}" session.${data.reason ? ` Reason: ${data.reason}` : ''}`,
+        },
+      ],
+    };
+  }
+}
+
+// TEACHER marks it done -> credits move (learner -5, teacher +10)
+class CompleteAction extends SessionAction {
+  constructor() {
+    super({ name: 'complete', allowedStatuses: ['accepted'], actorRole: 'teacher' });
+  }
+
+  async apply({ session, service }) {
+    // Only after the session has started
+    if (SessionTime.toStart(session.date, session.startTime).getTime() > Date.now()) {
+      throw new HttpError(400, 'You can mark a session as completed after it starts.');
+    }
+
+    return {
+      status: 'completed',
+      set: { completedAt: new Date(), settled: true },
+      // Runs AFTER the status was saved. If it fails, the status is rolled back.
+      afterSave: () => service.transferCredits(session),
+      notify: [
+        {
+          to: session.learnerEmail,
+          type: 'session_completed',
+          title: 'Session completed',
+          message: `Your "${session.topic}" session with ${session.teacherName} is complete. ${session.creditCost} credits were used.`,
+        },
+        {
+          to: session.teacherEmail,
+          type: 'session_completed',
+          title: 'Session completed',
+          message: `You earned ${session.creditReward} credits for teaching "${session.topic}" to ${session.learnerName}.`,
+        },
+      ],
+    };
+  }
+}
+
+// One ready-made object per action (the URL says which one to use)
+const SESSION_ACTIONS = {
+  accept: new AcceptAction(),
+  reject: new RejectAction(),
+  cancel: new CancelAction(),
+  complete: new CompleteAction(),
+};
+
+// ---------------------------------------------------------------------
+// SessionService: all database work for sessions
+// ---------------------------------------------------------------------
+class SessionService {
+  constructor(usersCollection, sessionsCollection, notificationService) {
+    this.users = usersCollection;
+    this.sessions = sessionsCollection;
+    this.notifier = notificationService;
+  }
+
+  async getUser(email) {
+    if (!email) throw new HttpError(400, 'A valid email is required.');
+    const user = await this.users.findOne({ email });
+    if (!user) throw new HttpError(404, 'User not found.');
+    return user;
+  }
+
+  // ---------- helpers ----------
+
+  // Adds easy-to-use fields for the pages
+  decorate(session, myEmail) {
+    const start = SessionTime.toStart(session.date, session.startTime);
+    const end = new Date(start.getTime() + (session.durationMinutes ?? 60) * 60000);
+    return {
+      ...session,
+      _id: undefined, // the pages use "id"
+      myRole: session.teacherEmail === myEmail ? 'teacher' : 'learner',
+      startAt: start.toISOString(),
+      endAt: end.toISOString(),
+      isPast: start.getTime() < Date.now(),
+      canComplete: session.status === 'accepted' && start.getTime() <= Date.now(),
+    };
+  }
+
+  // credits: balance, reserved (promised to open sessions) and available
+  async creditSummary(user) {
+    const open = await this.sessions.countDocuments({
+      learnerEmail: user.email,
+      status: { $in: ['pending', 'accepted'] },
+    });
+    const balance = Number(user?.credits ?? 0);
+    const reserved = open * SessionValidator.CREDIT_COST;
+    return { balance, reserved, available: balance - reserved };
+  }
+
+  // Is this person busy (accepted session) at that time?
+  async findConflict(email, date, startTime, durationMinutes, excludeId = null) {
+    const sameDay = await this.sessions
+      .find({ date, status: 'accepted', $or: [{ teacherEmail: email }, { learnerEmail: email }] })
+      .toArray();
+    return sameDay.some(
+      (s) => s.id !== excludeId && SessionTime.overlaps(startTime, durationMinutes, s.startTime, s.durationMinutes)
+    );
+  }
+
+  // Does the time fit inside one of the teacher's saved "teach" windows?
+  fitsAvailability(teacher, date, startTime, durationMinutes) {
+    const windows = teacher?.availability?.teach?.[SessionTime.dayKey(date)] ?? [];
+    const start = SessionTime.toMinutes(startTime);
+    return windows.some((w) => {
+      const from = SessionTime.toMinutes(w?.start);
+      const to = SessionTime.toMinutes(w?.end);
+      return from !== null && to !== null && from <= start && to >= start + durationMinutes;
+    });
+  }
+
+  // Moves credits: learner -cost, teacher +reward (safe against going below zero)
+  async transferCredits(session) {
+    const debit = await this.users.updateOne(
+      { email: session.learnerEmail, credits: { $gte: session.creditCost } },
+      { $inc: { credits: -session.creditCost } }
+    );
+    if (debit.matchedCount === 0) {
+      throw new HttpError(409, 'The learner does not have enough credits to complete this session.');
+    }
+    try {
+      await this.users.updateOne({ email: session.teacherEmail }, { $inc: { credits: session.creditReward } });
+    } catch (error) {
+      // Give the learner's credits back, then report the problem
+      await this.users.updateOne({ email: session.learnerEmail }, { $inc: { credits: session.creditCost } });
+      throw error;
+    }
+  }
+
+  // Shapes a user document for the "choose a student" screen
+  shapeStudent(doc, myLearnNames, full = false) {
+    const mine = myLearnNames.map((n) => n.toLowerCase());
+    const teaches = Array.isArray(doc?.skillsToTeach) ? doc.skillsToTeach : [];
+    return {
+      email: doc.email,
+      name: doc?.name ?? 'Student',
+      gender: doc?.gender ?? '',
+      university: doc?.university ?? '',
+      department: doc?.department ?? '',
+      headline: doc?.headline ?? '',
+      skillsToTeach: teaches,
+      matchedSkills: teaches.filter((s) => mine.includes(String(s).toLowerCase())),
+      teachAvailability: doc?.availability?.teach ?? {},
+      preferredMode: doc?.availability?.mode ?? 'Online',
+      ...(full ? { bio: doc?.bio ?? '', location: doc?.location ?? '' } : {}),
+    };
+  }
+
+  // ---------- students (only registered users from "users") ----------
+
+  async listStudents(email, query = {}) {
+    const me = await this.getUser(email);
+    const myLearn = Array.isArray(me?.skillsToLearn) ? me.skillsToLearn : [];
+
+    const filter = { email: { $ne: email }, role: 'user', status: { $ne: 'suspended' } };
+    const q = SessionValidator.text(query?.q).slice(0, 40);
+    if (q) {
+      const rx = new RegExp(escapeRegexText(q), 'i');
+      filter.$or = [{ name: rx }, { university: rx }, { department: rx }, { skillsToTeach: rx }];
+    }
+
+    const docs = await this.users
+      .find(filter, {
+        projection: {
+          email: 1, name: 1, gender: 1, university: 1, department: 1, headline: 1,
+          skillsToTeach: 1, 'availability.teach': 1, 'availability.mode': 1,
+        },
+      })
+      .limit(60)
+      .toArray();
+
+    return docs
+      .map((doc) => this.shapeStudent(doc, myLearn))
+      .sort((a, b) => b.matchedSkills.length - a.matchedSkills.length || a.name.localeCompare(b.name))
+      .slice(0, 30);
+  }
+
+  async getStudent(email, studentEmail) {
+    const me = await this.getUser(email);
+    const target = SessionValidator.cleanEmail(studentEmail);
+    const doc = target ? await this.users.findOne({ email: target }) : null;
+
+    if (!doc || target === email || doc.role !== 'user' || doc.status === 'suspended') {
+      throw new HttpError(404, 'Student not found.');
+    }
+    return this.shapeStudent(doc, Array.isArray(me?.skillsToLearn) ? me.skillsToLearn : [], true);
+  }
+
+  // ---------- sessions ----------
+
+  // The learner sends a request
+  async createRequest(email, body) {
+    const learner = await this.getUser(email);
+    const { errors, data } = SessionValidator.validateRequest(body);
+    if (errors.length > 0) throw new HttpError(400, errors.join(' '));
+
+    if (data.teacherEmail === email) throw new HttpError(400, 'You cannot request a session with yourself.');
+    const teacher = await this.users.findOne({ email: data.teacherEmail });
+    if (!teacher || teacher.role !== 'user' || teacher.status === 'suspended') {
+      throw new HttpError(404, 'That student is not available.');
+    }
+
+    // Enough credits? (credits already promised to other open sessions do not count)
+    const credits = await this.creditSummary(learner);
+    if (credits.available < SessionValidator.CREDIT_COST) {
+      throw new HttpError(
+        400,
+        `You need ${SessionValidator.CREDIT_COST} available credits for a session (you have ${Math.max(credits.available, 0)}). You can request more credits from your profile.`
+      );
+    }
+
+    // Not too many waiting requests
+    const pendingCount = await this.sessions.countDocuments({ learnerEmail: email, status: 'pending' });
+    if (pendingCount >= SessionValidator.MAX_OPEN_REQUESTS) {
+      throw new HttpError(400, `You can have at most ${SessionValidator.MAX_OPEN_REQUESTS} pending requests at a time.`);
+    }
+
+    // Same request twice?
+    const duplicate = await this.sessions.findOne({
+      learnerEmail: email,
+      teacherEmail: data.teacherEmail,
+      date: data.date,
+      startTime: data.startTime,
+      status: { $in: ['pending', 'accepted'] },
+    });
+    if (duplicate) throw new HttpError(409, 'You already requested this student at that time.');
+
+    // The learner must be free at that time
+    if (await this.findConflict(email, data.date, data.startTime, data.durationMinutes)) {
+      throw new HttpError(409, 'You already have an accepted session at that time.');
+    }
+
+    const now = new Date();
+    const session = {
+      id: makeUuid(),
+      learnerEmail: email,
+      learnerName: learner?.name ?? 'Student',
+      learnerGender: learner?.gender ?? '',
+      teacherEmail: data.teacherEmail,
+      teacherName: teacher?.name ?? 'Student',
+      teacherGender: teacher?.gender ?? '',
+      topic: data.topic,
+      objectives: data.objectives,
+      date: data.date,
+      startTime: data.startTime,
+      durationMinutes: data.durationMinutes,
+      mode: data.mode,
+      requested: { date: data.date, startTime: data.startTime },
+      status: 'pending',
+      meeting: null,
+      statusReason: '',
+      withinAvailability: this.fitsAvailability(teacher, data.date, data.startTime, data.durationMinutes),
+      creditCost: SessionValidator.CREDIT_COST,
+      creditReward: SessionValidator.CREDIT_REWARD,
+      settled: false,
+      statusHistory: [{ status: 'pending', at: now, by: email }],
+      createdAt: now,
+      updatedAt: now,
+    };
+    await this.sessions.insertOne(session);
+
+    // Tell the teacher
+    await this.notifier.notify(data.teacherEmail, {
+      type: 'session_requested',
+      title: 'New session request',
+      message: `${session.learnerName} wants to learn "${session.topic}" on ${session.date} at ${session.startTime}.`,
+      sessionId: session.id,
+    });
+
+    return this.decorate(session, email);
+  }
+
+  // All sessions where I am the learner OR the teacher
+  async listMine(email) {
+    const user = await this.getUser(email);
+    const docs = await this.sessions
+      .find({ $or: [{ learnerEmail: email }, { teacherEmail: email }] })
+      .sort({ createdAt: -1 })
+      .limit(200)
+      .toArray();
+
+    return {
+      sessions: docs.map((s) => this.decorate(s, email)),
+      credits: await this.creditSummary(user),
+    };
+  }
+
+  async getOne(email, sessionId) {
+    await this.getUser(email);
+    const session = await this.sessions.findOne({ id: sessionId });
+    if (!session || (session.learnerEmail !== email && session.teacherEmail !== email)) {
+      throw new HttpError(404, 'Session not found.');
+    }
+    return this.decorate(session, email);
+  }
+
+  // accept / reject / cancel / complete — ONE method for all four (polymorphism)
+  async performAction(email, sessionId, actionName, body) {
+    const action = SESSION_ACTIONS[actionName];
+    if (!action) throw new HttpError(404, 'Unknown action.');
+
+    const actor = await this.getUser(email);
+    const session = await this.sessions.findOne({ id: sessionId });
+    if (!session || (session.learnerEmail !== email && session.teacherEmail !== email)) {
+      throw new HttpError(404, 'Session not found.');
+    }
+
+    action.checkActor(session, email);
+    action.checkStatus(session);
+    const previousStatus = session.status; // remembered, in case we must undo
+
+    const result = await action.apply({
+      session,
+      actorEmail: email,
+      actorName: actor?.name ?? 'A student',
+      body,
+      service: this,
+    });
+
+    // Save the new status ONLY if nobody changed it meanwhile
+    const now = new Date();
+    const saved = await this.sessions.updateOne(
+      { id: sessionId, status: previousStatus },
+      {
+        $set: { ...result.set, status: result.status, updatedAt: now },
+        $push: { statusHistory: { status: result.status, at: now, by: email } },
+      }
+    );
+    if (saved.matchedCount === 0) {
+      throw new HttpError(409, 'This session was just updated. Please refresh and try again.');
+    }
+
+    // Extra work after saving (for example moving credits). Undo the status if it fails.
+    if (result.afterSave) {
+      try {
+        await result.afterSave();
+      } catch (error) {
+        await this.sessions.updateOne(
+          { id: sessionId },
+          { $set: { status: previousStatus, updatedAt: new Date() }, $pop: { statusHistory: 1 } }
+        );
+        throw error;
+      }
+    }
+
+    // Tell the other person (or both)
+    for (const note of result.notify ?? []) {
+      await this.notifier.notify(note.to, { ...note, sessionId });
+    }
+
+    return this.getOne(email, sessionId);
+  }
+}
+
+
+// =====================================================================
+//  PART 3 — ROUTES  (inside run(), right after your profile routes)
+// =====================================================================
+const notificationService = new NotificationService(notificationsCollection);
+const sessionService = new SessionService(usersCollection, sessionsCollection, notificationService);
+
+// ---------- Students (Session Request page: "choose a student") ----------
+
+// GET /session-students/:email?q=react  -> registered students (search is optional)
+app.get('/session-students/:email', async (req, res) => {
+  try {
+    res.send(await sessionService.listStudents(getEmail(req), req?.query));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// GET /session-students/:email/:studentEmail  -> one student (for the request form)
+app.get('/session-students/:email/:studentEmail', async (req, res) => {
+  try {
+    res.send(await sessionService.getStudent(getEmail(req), req?.params?.studentEmail));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// ---------- Sessions ----------
+
+// POST /sessions/:email  -> send a session request (I am the learner)
+app.post('/sessions/:email', async (req, res) => {
+  try {
+    res.status(201).send(await sessionService.createRequest(getEmail(req), req?.body));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// GET /sessions/:email  -> all my sessions { sessions, credits }
+app.get('/sessions/:email', async (req, res) => {
+  try {
+    res.send(await sessionService.listMine(getEmail(req)));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// GET /sessions/:email/:sessionId  -> one session (status, schedule, meeting info)
+app.get('/sessions/:email/:sessionId', async (req, res) => {
+  try {
+    res.send(await sessionService.getOne(getEmail(req), req?.params?.sessionId));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// PATCH /sessions/:email/:sessionId/:action   (action = accept | reject | cancel | complete)
+app.patch('/sessions/:email/:sessionId/:action', async (req, res) => {
+  try {
+    res.send(
+      await sessionService.performAction(getEmail(req), req?.params?.sessionId, req?.params?.action, req?.body)
+    );
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// ---------- Notifications ----------
+
+// GET /notifications/:email  -> { items, unreadCount }
+app.get('/notifications/:email', async (req, res) => {
+  try {
+    res.send(await notificationService.list(getEmail(req)));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// PATCH /notifications/:email/read-all  -> mark everything as read
+app.patch('/notifications/:email/read-all', async (req, res) => {
+  try {
+    res.send(await notificationService.markAllRead(getEmail(req)));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// PATCH /notifications/:email/:notificationId/read  -> mark one as read
+app.patch('/notifications/:email/:notificationId/read', async (req, res) => {
+  try {
+    res.send(await notificationService.markRead(getEmail(req), req?.params?.notificationId));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
     // =================================================================
     //  SERVER START
     // =================================================================

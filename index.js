@@ -1557,6 +1557,529 @@ app.patch('/notifications/:email/:notificationId/read', async (req, res) => {
   }
 });
 
+
+
+
+// =====================================================================
+//  LEARN&SHARE — EXPLORE SKILLS PAGE  (BACKEND, copy-paste only)
+// =====================================================================
+//  Paste in 2 places:
+//    PART A -> classes: ABOVE run()   (next to your other classes)
+//    PART B -> routes : INSIDE run(), anywhere after usersCollection
+//
+//  This code re-uses things you already have: usersCollection, sendError
+//  (sendError is defined inside run() in your profile routes).
+//
+//  NO LOGIN NEEDED: Explore Skills is a PUBLIC page, so these two routes
+//  do not use an email in the URL. They only READ the "users" collection.
+//
+//  WHERE THE DATA COMES FROM (the student's document in "users"):
+//    skillsToTeach [ "React", "Guitar" ]      <- what they can teach
+//    skillsToLearn [ "Spanish" ]              <- what they want to learn
+//    name, gender, university, department, headline, location
+//    availability.teach { sat: [...], ... }   <- from the Availability page
+//
+//  CATEGORIES: skills are saved as plain names, so the server works out
+//  the category from the NAME ("Python" -> Programming, "Guitar" -> Music).
+//  To teach it a new word, add it to SkillCategorizer.RULES below.
+//
+//  PRIVACY: emails are NEVER sent to visitors. If the page passes
+//  ?viewer=<email of a registered student>, the server adds each
+//  student's email so the logged-in person can start a session request.
+//
+//  OOP / SOLID used here:
+//    - SkillCategorizer : ONLY decides the category of a skill name
+//    - ExploreService   : ONLY reads data and shapes it for the page
+//    - Routes           : ONLY receive the request and send the answer
+// =====================================================================
+
+
+// =====================================================================
+//  PART A — CLASSES  (above run())
+// =====================================================================
+
+// ---------------------------------------------------------------------
+// SkillCategorizer: "Python" -> "Programming"
+// The FIRST rule that matches wins, so the order matters.
+// ---------------------------------------------------------------------
+class SkillCategorizer {
+  // Must match the list in ExploreSkills.jsx
+  static CATEGORIES = [
+    'Programming', 'Design', 'Languages', 'Music', 'Academics',
+    'Business', 'Photography & Video', 'Data & Excel', 'Communication', 'Other',
+  ];
+
+  static RULES = [
+    { category: 'Data & Excel', words: ['excel', 'spreadsheet', 'google sheets', 'power bi', 'tableau', 'data analysis', 'data analytics', 'data science', 'statistics', 'data visualization', 'pivot'] },
+    { category: 'Photography & Video', words: ['photography', 'photo', 'video editing', 'videography', 'premiere', 'after effects', 'lightroom', 'cinematography', 'filmmaking', 'camera', 'video'] },
+    { category: 'Design', words: ['graphic design', 'design', 'ui', 'ux', 'figma', 'photoshop', 'illustrator', 'canva', 'logo', 'drawing', 'sketching', 'animation', '3d', 'blender', 'typography', 'branding'] },
+    { category: 'Languages', words: ['english', 'ielts', 'toefl', 'bangla', 'bengali', 'spanish', 'french', 'german', 'arabic', 'hindi', 'japanese', 'korean', 'chinese', 'mandarin', 'urdu', 'italian', 'russian', 'language'] },
+    { category: 'Music', words: ['guitar', 'piano', 'violin', 'singing', 'music', 'drums', 'flute', 'harmonium', 'tabla', 'ukulele', 'vocal', 'song', 'keyboard'] },
+    { category: 'Business', words: ['marketing', 'business', 'finance', 'accounting', 'entrepreneurship', 'startup', 'sales', 'management', 'seo', 'economics', 'investment', 'stock', 'freelancing'] },
+    { category: 'Communication', words: ['public speaking', 'presentation', 'communication', 'writing', 'copywriting', 'debate', 'negotiation', 'leadership', 'interview', 'resume', 'cv'] },
+    { category: 'Academics', words: ['math', 'maths', 'mathematics', 'physics', 'chemistry', 'biology', 'calculus', 'algebra', 'geometry', 'ssc', 'hsc', 'admission', 'thesis', 'research', 'science', 'history', 'geography', 'gre', 'gmat', 'sat', 'study', 'tutoring'] },
+    { category: 'Programming', words: ['react', 'python', 'javascript', 'java', 'c++', 'c#', 'html', 'css', 'node', 'express', 'mongodb', 'sql', 'coding', 'programming', 'web development', 'development', 'django', 'flask', 'php', 'typescript', 'git', 'linux', 'android', 'flutter', 'kotlin', 'swift', 'algorithm', 'data structure', 'machine learning', 'ai', 'software', 'next.js', 'tailwind'] },
+  ];
+
+  // Ready-made regular expressions (built once, the first time they are needed)
+  static compiled = null;
+  static escape(text) {
+    return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+  static compile() {
+    SkillCategorizer.compiled = SkillCategorizer.RULES.map((rule) => ({
+      category: rule.category,
+      // the word must stand alone: "ui" matches "UI/UX" but not "guitar"
+      rx: new RegExp(`(^|[^a-z0-9])(${rule.words.map(SkillCategorizer.escape).join('|')})([^a-z0-9]|$)`),
+    }));
+  }
+
+  static categoryOf(name) {
+    if (!SkillCategorizer.compiled) SkillCategorizer.compile();
+    const key = String(name ?? '').trim().toLowerCase();
+    if (!key) return 'Other';
+    const rule = SkillCategorizer.compiled.find((r) => r.rx.test(key));
+    return rule ? rule.category : 'Other';
+  }
+}
+
+// ---------------------------------------------------------------------
+// ExploreService: reads the "users" collection and shapes the answers
+// ---------------------------------------------------------------------
+class ExploreService {
+  // Only real, active students (no admins, no suspended accounts)
+  static BASE_FILTER = { role: 'user', status: { $ne: 'suspended' } };
+  static MAX_USERS = 1500; // safety limit for one request
+  static MAX_SKILLS = 120;
+
+  constructor(usersCollection) {
+    this.users = usersCollection;
+  }
+
+  static text(value, max = 60) {
+    return (typeof value === 'string' ? value.trim() : '').slice(0, max);
+  }
+
+  // A clean list of skill names from a user (no empty or duplicate names)
+  static skillList(value) {
+    const seen = new Set();
+    const list = [];
+    for (const item of Array.isArray(value) ? value : []) {
+      const name = typeof item === 'string' ? item.trim() : '';
+      if (name && !seen.has(name.toLowerCase())) {
+        seen.add(name.toLowerCase());
+        list.push(name);
+      }
+    }
+    return list;
+  }
+
+  async loadUsers(extraFilter, projection) {
+    return this.users
+      .find({ ...ExploreService.BASE_FILTER, ...extraFilter }, { projection })
+      .limit(ExploreService.MAX_USERS)
+      .toArray();
+  }
+
+  // ---------- 1) the skill "universe" ----------
+  // Returns { stats, categories, skills } for the search box + category chips
+  async overview(query = {}) {
+    const q = ExploreService.text(query?.q, 40).toLowerCase();
+    const category = ExploreService.text(query?.category, 30);
+
+    const users = await this.loadUsers({}, { name: 1, gender: 1, skillsToTeach: 1, skillsToLearn: 1 });
+
+    // Count teachers and learners for every skill (case-insensitive)
+    const map = new Map();
+    const entryFor = (name) => {
+      const key = name.toLowerCase();
+      if (!map.has(key)) {
+        map.set(key, { name, category: SkillCategorizer.categoryOf(name), teachers: 0, learners: 0, sampleTeachers: [] });
+      }
+      return map.get(key);
+    };
+
+    let teacherCount = 0;
+    let learnerCount = 0;
+    for (const user of users) {
+      const teach = ExploreService.skillList(user?.skillsToTeach);
+      const learn = ExploreService.skillList(user?.skillsToLearn);
+      if (teach.length > 0) teacherCount += 1;
+      if (learn.length > 0) learnerCount += 1;
+
+      for (const name of teach) {
+        const entry = entryFor(name);
+        entry.teachers += 1;
+        if (entry.sampleTeachers.length < 4) {
+          entry.sampleTeachers.push({ name: user?.name ?? 'Student', gender: user?.gender ?? '' });
+        }
+      }
+      for (const name of learn) entryFor(name).learners += 1;
+    }
+
+    const all = [...map.values()];
+    const stats = { students: users.length, skills: all.length, teachers: teacherCount, learners: learnerCount };
+
+    // The search narrows the skills; the category chips count what is left
+    const searched = q ? all.filter((s) => s.name.toLowerCase().includes(q)) : all;
+    const counts = {};
+    searched.forEach((s) => {
+      counts[s.category] = (counts[s.category] ?? 0) + 1;
+    });
+    const categories = SkillCategorizer.CATEGORIES.map((name) => ({ name, count: counts[name] ?? 0 })).filter((c) => c.count > 0);
+
+    const skills = (category && category !== 'All' ? searched.filter((s) => s.category === category) : searched)
+      .sort((a, b) => b.teachers + b.learners - (a.teachers + a.learners) || a.name.localeCompare(b.name))
+      .slice(0, ExploreService.MAX_SKILLS);
+
+    return { stats, categories, total: searched.length, skills };
+  }
+
+  // ---------- 2) students ----------
+  // query: skill, type (teach|learn), q, category, page, limit, viewer
+  async students(query = {}) {
+    const skill = ExploreService.text(query?.skill, 40);
+    const type = query?.type === 'learn' ? 'learn' : 'teach';
+    const q = ExploreService.text(query?.q, 40);
+    const category = ExploreService.text(query?.category, 30);
+    const limit = Math.min(Math.max(parseInt(query?.limit, 10) || 12, 1), 24);
+    const page = Math.max(parseInt(query?.page, 10) || 1, 1);
+
+    // 1) Database filter: a specific skill, or the search text
+    const field = type === 'learn' ? 'skillsToLearn' : 'skillsToTeach';
+    const filter = {};
+    if (skill) {
+      filter[field] = new RegExp(`^${SkillCategorizer.escape(skill)}$`, 'i');
+    } else if (q) {
+      const rx = new RegExp(SkillCategorizer.escape(q), 'i');
+      filter.$or = [{ name: rx }, { university: rx }, { department: rx }, { skillsToTeach: rx }, { skillsToLearn: rx }];
+    }
+
+    let docs = await this.loadUsers(filter, {
+      email: 1, name: 1, gender: 1, university: 1, department: 1, headline: 1, location: 1,
+      skillsToTeach: 1, skillsToLearn: 1, 'availability.teach': 1, 'availability.mode': 1,
+    });
+
+    // 2) Category filter (the category is worked out from the skill names)
+    if (!skill && category && category !== 'All') {
+      docs = docs.filter((d) =>
+        [...ExploreService.skillList(d?.skillsToTeach), ...ExploreService.skillList(d?.skillsToLearn)].some(
+          (s) => SkillCategorizer.categoryOf(s) === category
+        )
+      );
+    }
+
+    // 3) Who is looking? (a registered student gets emails + "matches your goals")
+    const viewerEmail = ExploreService.text(query?.viewer, 120).toLowerCase();
+    const viewer = viewerEmail.includes('@')
+      ? await this.users.findOne({ email: viewerEmail, ...ExploreService.BASE_FILTER })
+      : null;
+    const myGoals = ExploreService.skillList(viewer?.skillsToLearn).map((s) => s.toLowerCase());
+    if (viewer) docs = docs.filter((d) => d?.email !== viewerEmail);
+
+    // 4) Shape, sort and cut one page
+    const shaped = docs
+      .map((doc) => this.shapeStudent(doc, myGoals, Boolean(viewer)))
+      .sort(
+        (a, b) =>
+          b.matchedSkills.length - a.matchedSkills.length ||
+          b.skillsToTeach.length + b.skillsToLearn.length - (a.skillsToTeach.length + a.skillsToLearn.length) ||
+          a.name.localeCompare(b.name)
+      );
+
+    const total = shaped.length;
+    const start = (page - 1) * limit;
+    return { students: shaped.slice(start, start + limit), total, page, hasMore: start + limit < total };
+  }
+
+  // The public shape of a student (NO email unless the viewer is a registered student)
+  shapeStudent(doc, myGoals, includeEmail) {
+    const teach = ExploreService.skillList(doc?.skillsToTeach);
+    const learn = ExploreService.skillList(doc?.skillsToLearn);
+    const days = ['sat', 'sun', 'mon', 'tue', 'wed', 'thu', 'fri'].filter(
+      (d) => Array.isArray(doc?.availability?.teach?.[d]) && doc.availability.teach[d].length > 0
+    );
+
+    return {
+      id: String(doc?._id ?? doc?.email),
+      name: doc?.name ?? 'Student',
+      gender: doc?.gender ?? '',
+      university: doc?.university ?? '',
+      department: doc?.department ?? '',
+      headline: doc?.headline ?? '',
+      location: doc?.location ?? '',
+      skillsToTeach: teach.slice(0, 8),
+      skillsToLearn: learn.slice(0, 8),
+      teachDays: days,
+      preferredMode: doc?.availability?.mode ?? 'Online',
+      matchedSkills: teach.filter((s) => myGoals.includes(s.toLowerCase())),
+      ...(includeEmail ? { email: doc?.email } : {}),
+    };
+  }
+}
+
+
+// =====================================================================
+//  PART B — ROUTES  (inside run(), after usersCollection)
+// =====================================================================
+const exploreService = new ExploreService(usersCollection);
+
+// GET /explore/skills?q=react&category=Programming
+//   -> { stats, categories, total, skills }
+app.get('/explore/skills', async (req, res) => {
+  try {
+    res.send(await exploreService.overview(req?.query));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// GET /explore/students?skill=React&type=teach&page=1&viewer=me@x.edu
+//   (or ?q=dhaka&category=Music)  -> { students, total, page, hasMore }
+app.get('/explore/students', async (req, res) => {
+  try {
+    res.send(await exploreService.students(req?.query));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+
+// =====================================================================
+//  LEARN&SHARE — WALLET PAGE  (BACKEND, copy-paste only)
+// =====================================================================
+//  Paste in 2 places:
+//    PART A -> class : ABOVE run()  (next to your other classes)
+//    PART B -> route : INSIDE run(), right AFTER your sessions routes
+//
+//  Needs things you already have:
+//    usersCollection, sessionsCollection, creditRequestsCollection,
+//    HttpError, getEmail, sendError
+//  (sessionsCollection comes from sessions.backend.js,
+//   creditRequestsCollection from the profile page backend.)
+//
+//  ONE route:  GET /wallet/:email   -> everything the Wallet page shows.
+//  Requesting credits uses the route you already have: POST /credit-requests
+//
+//  HOW THE NUMBERS ARE WORKED OUT (nothing new is saved!)
+//    balance          = users.credits                       (the real number)
+//    reserved         = 5 x (my pending + accepted sessions as LEARNER)
+//    available        = balance - reserved
+//    pendingEarnings  = 10 x (my accepted sessions as TEACHER)
+//    transactions     = built from:
+//        - completed sessions   (teacher +10, learner -5)
+//        - approved credit requests (+amount, given by the admin)
+//        - the starting credits ("Welcome credits"), worked out as
+//          balance - (everything above)  -> so the list always adds up
+//    monthly          = earned / spent for the last 6 months
+//
+//  FOR YOUR FUTURE ADMIN "CREDIT REQUESTS" PAGE:
+//    when the admin approves a request, please do all 3 of these:
+//      1) creditRequests: set status "approved" and respondedAt = new Date()
+//      2) users:          $inc { credits: amount }
+//      3) (optional)      create a notification for the student
+//    The wallet will then show it as "Credits from admin".
+//
+//  NOTE: this code never uses HTTP 401 / 403 for normal problems, because
+//  your useAxiosSecure logs the user out on 401 and redirects on 403.
+//
+//  OOP / SOLID: WalletService has ONE job (read data + do the sums).
+//  The route only receives the request and sends the answer.
+// =====================================================================
+
+
+// =====================================================================
+//  PART A — CLASS  (above run())
+// =====================================================================
+class WalletService {
+  static MONTHS_SHOWN = 6;
+  static COST = 5;     // what a learner pays (fallback)
+  static REWARD = 10;  // what a teacher earns (fallback)
+
+  constructor(usersCollection, sessionsCollection, creditRequestsCollection) {
+    this.users = usersCollection;
+    this.sessions = sessionsCollection;
+    this.creditRequests = creditRequestsCollection;
+  }
+
+  // "2026-12-10T08:00:00Z" -> "2026-12" in Bangladesh time
+  static monthKey(date) {
+    const d = new Date(date);
+    if (Number.isNaN(d.getTime())) return null;
+    return new Date(d.getTime() + 6 * 3600 * 1000).toISOString().slice(0, 7);
+  }
+
+  // The last N months as [{ key: "2026-07", label: "Jul" }, ...] (oldest first)
+  static lastMonths(count) {
+    const now = new Date(Date.now() + 6 * 3600 * 1000);
+    return Array.from({ length: count }, (_, i) => {
+      const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - (count - 1 - i), 1));
+      return {
+        key: d.toISOString().slice(0, 7),
+        label: d.toLocaleDateString('en-GB', { month: 'short', timeZone: 'UTC' }),
+      };
+    });
+  }
+
+  async getWallet(email) {
+    if (!email) throw new HttpError(400, 'A valid email is required.');
+    const user = await this.users.findOne({ email });
+    if (!user) throw new HttpError(404, 'User not found.');
+
+    const balance = Number(user?.credits ?? 0);
+
+    // 1) My sessions (as learner or teacher) that touch credits
+    const sessions = await this.sessions
+      .find({
+        $or: [{ learnerEmail: email }, { teacherEmail: email }],
+        status: { $in: ['pending', 'accepted', 'completed'] },
+      })
+      .limit(500)
+      .toArray();
+
+    // 2) Credits the admin gave me
+    const approved = await this.creditRequests.find({ email, status: 'approved' }).limit(200).toArray();
+
+    // ---------- the ledger (list of money movements) ----------
+    const rows = [];
+
+    for (const s of sessions) {
+      if (s.status !== 'completed') continue;
+      const iTeach = s.teacherEmail === email;
+      rows.push({
+        id: `${s.id}-${iTeach ? 'earned' : 'spent'}`,
+        type: iTeach ? 'earned' : 'spent',
+        title: iTeach ? `Taught “${s.topic}”` : `Learned “${s.topic}”`,
+        description: iTeach ? `Session with ${s.learnerName}` : `Session with ${s.teacherName}`,
+        amount: iTeach ? Number(s.creditReward ?? WalletService.REWARD) : -Number(s.creditCost ?? WalletService.COST),
+        date: s.completedAt ?? s.updatedAt ?? s.createdAt,
+        sessionId: s.id,
+      });
+    }
+
+    for (const r of approved) {
+      rows.push({
+        id: `grant-${r.id ?? r._id}`,
+        type: 'granted',
+        title: 'Credits from admin',
+        description: r.reason ? `Request: ${r.reason}` : 'Your credit request was approved',
+        amount: Number(r.amount ?? 0),
+        date: r.respondedAt ?? r.updatedAt ?? r.createdAt,
+        sessionId: null,
+      });
+    }
+
+    // The credits the student started with = balance - everything else
+    const net = rows.reduce((sum, row) => sum + row.amount, 0);
+    const opening = balance - net;
+    if (opening > 0) {
+      rows.push({
+        id: 'welcome',
+        type: 'bonus',
+        title: 'Welcome credits',
+        description: 'Starting credits for joining Learn&Share',
+        amount: opening,
+        date: user?.created_at ?? user?.createdAt ?? new Date(0).toISOString(),
+        sessionId: null,
+      });
+    }
+
+    // Oldest first -> running balance -> then newest first for the page
+    rows.sort((a, b) => new Date(a.date) - new Date(b.date));
+    let running = opening > 0 ? 0 : opening;
+    for (const row of rows) {
+      running += row.amount;
+      row.balanceAfter = running;
+    }
+    const transactions = [...rows].reverse().slice(0, 100);
+
+    // ---------- totals ----------
+    const sum = (type) => rows.filter((r) => r.type === type).reduce((total, r) => total + Math.abs(r.amount), 0);
+    const totals = {
+      earned: sum('earned'),
+      spent: sum('spent'),
+      received: sum('granted'),
+      welcome: opening > 0 ? opening : 0,
+      sessionsTaught: rows.filter((r) => r.type === 'earned').length,
+      sessionsLearned: rows.filter((r) => r.type === 'spent').length,
+    };
+
+    // ---------- reserved / available / coming up ----------
+    const openAsLearner = sessions.filter((s) => s.learnerEmail === email && ['pending', 'accepted'].includes(s.status));
+    const acceptedAsTeacher = sessions.filter((s) => s.teacherEmail === email && s.status === 'accepted');
+    const reserved = openAsLearner.reduce((total, s) => total + Number(s.creditCost ?? WalletService.COST), 0);
+    const pendingEarnings = acceptedAsTeacher.reduce((total, s) => total + Number(s.creditReward ?? WalletService.REWARD), 0);
+
+    const upcoming = [...openAsLearner, ...acceptedAsTeacher]
+      .filter((s, i, all) => all.findIndex((x) => x.id === s.id) === i)
+      .map((s) => {
+        const iTeach = s.teacherEmail === email;
+        return {
+          id: s.id,
+          topic: s.topic,
+          date: s.date,
+          startTime: s.startTime,
+          status: s.status,
+          role: iTeach ? 'teacher' : 'learner',
+          otherName: iTeach ? s.learnerName : s.teacherName,
+          otherGender: iTeach ? s.learnerGender : s.teacherGender,
+          amount: iTeach ? Number(s.creditReward ?? WalletService.REWARD) : -Number(s.creditCost ?? WalletService.COST),
+        };
+      })
+      .sort((a, b) => `${a.date} ${a.startTime}`.localeCompare(`${b.date} ${b.startTime}`))
+      .slice(0, 8);
+
+    // ---------- last 6 months ----------
+    const months = WalletService.lastMonths(WalletService.MONTHS_SHOWN).map((m) => ({ ...m, earned: 0, spent: 0 }));
+    for (const row of rows) {
+      if (row.type !== 'earned' && row.type !== 'spent' && row.type !== 'granted') continue;
+      const slot = months.find((m) => m.key === WalletService.monthKey(row.date));
+      if (!slot) continue;
+      if (row.amount > 0) slot.earned += row.amount; // earned + admin credits count as "in"
+      else slot.spent += Math.abs(row.amount);
+    }
+
+    // ---------- my credit requests ----------
+    const requests = (await this.creditRequests.find({ email }).sort({ createdAt: -1 }).limit(10).toArray()).map((r) => ({
+      id: String(r.id ?? r._id),
+      amount: r.amount,
+      reason: r.reason ?? '',
+      status: r.status ?? 'pending',
+      createdAt: r.createdAt,
+      respondedAt: r.respondedAt ?? null,
+    }));
+
+    return {
+      name: user?.name ?? 'Student',
+      balance,
+      reserved,
+      available: balance - reserved,
+      pendingEarnings,
+      totals,
+      months,
+      transactions,
+      upcoming,
+      requests,
+      rules: { cost: WalletService.COST, reward: WalletService.REWARD },
+    };
+  }
+}
+
+
+// =====================================================================
+//  PART B — ROUTE  (inside run(), after your sessions routes)
+// =====================================================================
+const walletService = new WalletService(usersCollection, sessionsCollection, creditRequestsCollection);
+
+// GET /wallet/:email  -> balance, totals, months, transactions, upcoming, requests
+app.get('/wallet/:email', async (req, res) => {
+  try {
+    res.send(await walletService.getWallet(getEmail(req)));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
     // =================================================================
     //  SERVER START
     // =================================================================

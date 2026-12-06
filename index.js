@@ -2080,6 +2080,661 @@ app.get('/wallet/:email', async (req, res) => {
   }
 });
 
+
+
+
+// =====================================================================
+//  LEARN&SHARE — NOTIFICATIONS PAGE  (BACKEND, copy-paste only)
+// =====================================================================
+//  Paste in 2 places:
+//    PART A -> class  : ABOVE run(), but BELOW the NotificationService
+//                       class from sessions.backend.js (it EXTENDS it,
+//                       so it must be written after it)
+//    PART B -> routes : INSIDE run(), right AFTER your sessions routes
+//
+//  Needs things you already have:
+//    NotificationService (sessions.backend.js), notificationsCollection,
+//    sessionsCollection, HttpError, getEmail, sendError
+//
+//  WHAT THE PAGE GETS (GET /notification-center/:email):
+//    summary : { total, unread, byType, pendingReplies, nextSession }
+//    items   : notifications, newest first, each with a "session" snapshot
+//              (topic, date, time, status, the other student, meeting info)
+//    page, hasMore
+//  The notifications themselves are created by the sessions backend when
+//  somebody requests, accepts, declines, cancels or completes a session.
+//
+//  OOP / SOLID used here:
+//    - NotificationCenterService EXTENDS NotificationService (inheritance):
+//      it re-uses notify() and adds paging, filters, related session info
+//      and deleting. It also OVERRIDES markRead / markAllRead to return a
+//      smaller answer (polymorphism).
+//    - Routes only receive the request and send the answer.
+//
+//  NOTE: this code never uses HTTP 401 / 403 for normal problems, because
+//  your useAxiosSecure logs the user out on 401 and redirects on 403.
+// =====================================================================
+
+
+// =====================================================================
+//  PART A — CLASS  (above run(), below NotificationService)
+// =====================================================================
+class NotificationCenterService extends NotificationService {
+  // The kinds of notification the sessions backend creates
+  static TYPES = ['session_requested', 'session_accepted', 'session_rejected', 'session_cancelled', 'session_completed'];
+  static MAX_PAGE_SIZE = 30;
+  static MAX_PAGES = 20;
+
+  constructor(notificationsCollection, sessionsCollection) {
+    super(notificationsCollection); // sets this.notifications
+    this.sessions = sessionsCollection;
+  }
+
+  // "2026-12-10" + "18:30" -> Date (Bangladesh Time)
+  static startOf(session) {
+    return new Date(`${session?.date}T${session?.startTime}:00+06:00`);
+  }
+
+  // How many unread? (small helper used by the answers below)
+  async unreadCount(email) {
+    return this.notifications.countDocuments({ to: email, read: false });
+  }
+
+  // ---- OVERRIDES: the parent returns the whole list, the page only needs the count ----
+  async markRead(email, notificationId) {
+    if (!email) throw new HttpError(400, 'A valid email is required.');
+    await this.notifications.updateOne({ to: email, id: notificationId }, { $set: { read: true } });
+    return { unreadCount: await this.unreadCount(email) };
+  }
+
+  async markAllRead(email) {
+    if (!email) throw new HttpError(400, 'A valid email is required.');
+    await this.notifications.updateMany({ to: email, read: false }, { $set: { read: true } });
+    return { unreadCount: 0 };
+  }
+
+  // ---- NEW: delete one / delete all that were read ----
+  async remove(email, notificationId) {
+    if (!email) throw new HttpError(400, 'A valid email is required.');
+    await this.notifications.deleteOne({ to: email, id: notificationId });
+    return { unreadCount: await this.unreadCount(email) };
+  }
+
+  async clearRead(email) {
+    if (!email) throw new HttpError(400, 'A valid email is required.');
+    await this.notifications.deleteMany({ to: email, read: true });
+    return { unreadCount: await this.unreadCount(email) };
+  }
+
+  // A short, safe copy of a session to show under a notification
+  snapshot(session, email) {
+    if (!session) return null;
+    const iTeach = session.teacherEmail === email;
+    const iLearn = session.learnerEmail === email;
+    if (!iTeach && !iLearn) return null; // never show somebody else's session
+
+    return {
+      id: session.id,
+      topic: session.topic,
+      date: session.date,
+      startTime: session.startTime,
+      durationMinutes: session.durationMinutes,
+      mode: session.mode,
+      status: session.status,
+      myRole: iTeach ? 'teacher' : 'learner',
+      otherName: iTeach ? session.learnerName : session.teacherName,
+      otherGender: iTeach ? session.learnerGender : session.teacherGender,
+      statusReason: session.statusReason ?? '',
+      // meeting details only become visible once the session is accepted
+      meeting: ['accepted', 'completed'].includes(session.status) ? session.meeting ?? null : null,
+      startAt: NotificationCenterService.startOf(session).toISOString(),
+    };
+  }
+
+  // ---- the main answer for the page ----
+  // query: type (one or many, comma separated), unread ("1"), page, limit
+  async center(email, query = {}) {
+    if (!email) throw new HttpError(400, 'A valid email is required.');
+
+    // 1) Filters (only known types are accepted)
+    const types = String(query?.type ?? '')
+      .split(',')
+      .map((t) => t.trim())
+      .filter((t) => NotificationCenterService.TYPES.includes(t));
+    const onlyUnread = query?.unread === '1' || query?.unread === 'true';
+    const limit = Math.min(Math.max(parseInt(query?.limit, 10) || 15, 1), NotificationCenterService.MAX_PAGE_SIZE);
+    const page = Math.min(Math.max(parseInt(query?.page, 10) || 1, 1), NotificationCenterService.MAX_PAGES);
+
+    const filter = { to: email };
+    if (types.length > 0) filter.type = { $in: types };
+    if (onlyUnread) filter.read = false;
+
+    // 2) One page of notifications (we ask for one extra to know if there is a next page)
+    const start = (page - 1) * limit;
+    const fetched = await this.notifications.find(filter).sort({ createdAt: -1 }).limit(start + limit + 1).toArray();
+    const items = fetched.slice(start, start + limit);
+    const hasMore = fetched.length > start + limit;
+
+    // 3) Attach the related session to each notification
+    const ids = [...new Set(items.map((n) => n.sessionId).filter(Boolean))];
+    const sessionDocs = ids.length > 0 ? await this.sessions.find({ id: { $in: ids } }).toArray() : [];
+    const byId = new Map(sessionDocs.map((s) => [s.id, s]));
+
+    // 4) Numbers for the chips and the top cards
+    const all = await this.notifications.find({ to: email }).limit(1000).toArray();
+    const byType = {};
+    all.forEach((n) => {
+      byType[n.type] = (byType[n.type] ?? 0) + 1;
+    });
+
+    const mine = await this.sessions
+      .find({ $or: [{ learnerEmail: email }, { teacherEmail: email }], status: { $in: ['pending', 'accepted'] } })
+      .limit(300)
+      .toArray();
+    const now = Date.now();
+    const pendingReplies = mine.filter(
+      (s) => s.teacherEmail === email && s.status === 'pending' && NotificationCenterService.startOf(s).getTime() > now
+    ).length;
+    const next = mine
+      .filter((s) => s.status === 'accepted' && NotificationCenterService.startOf(s).getTime() > now)
+      .sort((a, b) => NotificationCenterService.startOf(a) - NotificationCenterService.startOf(b))[0];
+
+    return {
+      items: items.map((n) => ({
+        id: n.id,
+        type: n.type,
+        title: n.title,
+        message: n.message,
+        read: Boolean(n.read),
+        createdAt: n.createdAt,
+        sessionId: n.sessionId ?? null,
+        session: this.snapshot(byId.get(n.sessionId), email),
+      })),
+      page,
+      hasMore,
+      summary: {
+        total: all.length,
+        unread: all.filter((n) => !n.read).length,
+        byType,
+        pendingReplies,
+        nextSession: this.snapshot(next, email),
+      },
+    };
+  }
+}
+
+
+// =====================================================================
+//  PART B — ROUTES  (inside run(), after your sessions routes)
+// =====================================================================
+const notificationCenter = new NotificationCenterService(notificationsCollection, sessionsCollection);
+
+// GET /notification-center/:email?type=session_requested&unread=1&page=1&limit=15
+app.get('/notification-center/:email', async (req, res) => {
+  try {
+    res.send(await notificationCenter.center(getEmail(req), req?.query));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// PATCH /notification-center/:email/read-all  -> mark everything as read
+app.patch('/notification-center/:email/read-all', async (req, res) => {
+  try {
+    res.send(await notificationCenter.markAllRead(getEmail(req)));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// PATCH /notification-center/:email/:notificationId/read  -> mark one as read
+app.patch('/notification-center/:email/:notificationId/read', async (req, res) => {
+  try {
+    res.send(await notificationCenter.markRead(getEmail(req), req?.params?.notificationId));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// DELETE /notification-center/:email/:notificationId  -> delete one
+app.delete('/notification-center/:email/:notificationId', async (req, res) => {
+  try {
+    res.send(await notificationCenter.remove(getEmail(req), req?.params?.notificationId));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// DELETE /notification-center/:email  -> delete every notification that was already read
+app.delete('/notification-center/:email', async (req, res) => {
+  try {
+    res.send(await notificationCenter.clearRead(getEmail(req)));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// =====================================================================
+//  LEARN&SHARE — USER OVERVIEW PAGE  (BACKEND, copy-paste only)
+// =====================================================================
+//  Paste in 3 places:
+//    PART 1 -> collection : INSIDE run(), next to your other collections
+//    PART 2 -> classes    : ABOVE run()   (below the sessions classes)
+//    PART 3 -> routes     : INSIDE run(), right AFTER your sessions routes
+//
+//  Needs things you already have:
+//    usersCollection, sessionsCollection, HttpError, getEmail, sendError,
+//    notificationService  (from sessions.backend.js — used to tell a student
+//                          "somebody rated you")
+//
+//  TWO routes:
+//    GET  /overview/:email  -> everything the Overview page shows
+//    POST /reviews/:email   -> rate the other student after a COMPLETED
+//                              session (body: sessionId, rating 1-5, comment)
+//
+//  WHY A REVIEW ROUTE HERE?  The Overview shows ratings and reviews, so
+//  there must be a way to create them. Your future "Reviews" page can
+//  re-use the same "reviews" collection and this POST route.
+//
+//  Collection "reviews":
+//    id, sessionId, reviewerEmail, reviewerName, reviewerGender,
+//    revieweeEmail, revieweeName, rating (1-5), comment, topic, createdAt
+//  Rule: ONE review per person per session.
+//  (Optional, in MongoDB Atlas: a unique index on { sessionId: 1, reviewerEmail: 1 }
+//   makes that rule bullet-proof.)
+//
+//  WHAT /overview/:email WORKS OUT (nothing new is saved for it):
+//    kpis        credits (balance / reserved / available / change in 7 days),
+//                sessions taught + learned (and this month), hours, rating
+//    upcoming    my next accepted sessions
+//    waiting     requests waiting for MY reply / requests I am waiting on
+//    skills      skillsToTeach + skillsToLearn from the users document
+//    charts      monthly (6 months), weekly credit flow (8 weeks),
+//                busiest days, top skills, give-and-take balance
+//    rating      average, count, 1-5 star distribution, latest reviews
+//    toReview    completed sessions I have not rated yet
+//    suggestions students who teach what I want to learn
+//    completeness profile strength in percent, availability summary
+//
+//  NOTE: never uses HTTP 401 / 403 for normal problems, because your
+//  useAxiosSecure logs the user out on 401 and redirects on 403.
+//
+//  OOP / SOLID used here:
+//    - OverviewService : ONLY reads and does the sums (single job)
+//    - ReviewService   : ONLY creates reviews (single job)
+//    - Routes          : ONLY receive the request and send the answer
+// =====================================================================
+
+
+// =====================================================================
+//  PART 1 — COLLECTION  (inside run(), next to your other collections)
+// =====================================================================
+const reviewsCollection = db.collection('reviews');
+
+
+// =====================================================================
+//  PART 2 — CLASSES  (above run(), below the sessions classes)
+// =====================================================================
+
+// ---------------------------------------------------------------------
+// OverviewService: collects the data for the Overview page
+// ---------------------------------------------------------------------
+class OverviewService {
+  static WEEKS = 8;
+  static MONTHS = 6;
+  static COST = 5;     // fallbacks if a session has no credit numbers
+  static REWARD = 10;
+  static WEEK_DAYS = ['sat', 'sun', 'mon', 'tue', 'wed', 'thu', 'fri'];
+
+  constructor(usersCollection, sessionsCollection, reviewsCollection) {
+    this.users = usersCollection;
+    this.sessions = sessionsCollection;
+    this.reviews = reviewsCollection;
+  }
+
+  // ---------- small date helpers (Bangladesh time, GMT+6) ----------
+
+  // any date -> "YYYY-MM-DD" in Bangladesh
+  static bdDay(value) {
+    const d = new Date(value);
+    return Number.isNaN(d.getTime()) ? null : new Date(d.getTime() + 6 * 3600 * 1000).toISOString().slice(0, 10);
+  }
+
+  // "2026-12-10" + "18:30" -> Date
+  static startOf(session) {
+    return new Date(`${session?.date}T${session?.startTime}:00+06:00`);
+  }
+
+  // "2026-12-10" -> "thu"
+  static dayKey(date) {
+    const [y, m, d] = String(date).split('-').map(Number);
+    return ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'][new Date(Date.UTC(y, m - 1, d)).getUTCDay()];
+  }
+
+  // the last N weeks, oldest first: [{ start: "2026-11-01", end: "2026-11-07", label: "1 Nov" }, ...]
+  static weekBuckets(count) {
+    const today = new Date(`${OverviewService.bdDay(Date.now())}T00:00:00Z`).getTime();
+    return Array.from({ length: count }, (_, i) => {
+      const back = count - 1 - i;
+      const end = new Date(today - back * 7 * 86400000);
+      const start = new Date(end.getTime() - 6 * 86400000);
+      return {
+        start: start.toISOString().slice(0, 10),
+        end: end.toISOString().slice(0, 10),
+        label: start.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' }),
+      };
+    });
+  }
+
+  // the last N months, oldest first: [{ key: "2026-07", label: "Jul" }, ...]
+  static monthBuckets(count) {
+    const now = new Date(Date.now() + 6 * 3600 * 1000);
+    return Array.from({ length: count }, (_, i) => {
+      const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - (count - 1 - i), 1));
+      return { key: d.toISOString().slice(0, 7), label: d.toLocaleDateString('en-GB', { month: 'short', timeZone: 'UTC' }) };
+    });
+  }
+
+  // a clean list of skill names
+  static names(value) {
+    return [...new Set((Array.isArray(value) ? value : []).filter((n) => typeof n === 'string' && n.trim()).map((n) => n.trim()))];
+  }
+
+  // profile strength in percent (10 small checks)
+  static completeness(user) {
+    const checks = [
+      user?.headline, user?.bio, user?.university, user?.department, user?.location, user?.gender,
+      OverviewService.names(user?.skillsToTeach).length > 0,
+      OverviewService.names(user?.skillsToLearn).length > 0,
+      Array.isArray(user?.education) && user.education.length > 0,
+      Object.values(user?.links ?? {}).some(Boolean),
+    ];
+    return Math.round((checks.filter(Boolean).length / checks.length) * 100);
+  }
+
+  // total hours per week in one availability side ({ sat: [{start,end}], ... })
+  static availabilityHours(side) {
+    let minutes = 0;
+    let days = 0;
+    for (const day of OverviewService.WEEK_DAYS) {
+      const slots = Array.isArray(side?.[day]) ? side[day] : [];
+      if (slots.length > 0) days += 1;
+      for (const s of slots) {
+        const [a, b] = [String(s?.start).split(':').map(Number), String(s?.end).split(':').map(Number)];
+        const diff = b[0] * 60 + b[1] - (a[0] * 60 + a[1]);
+        if (Number.isFinite(diff) && diff > 0) minutes += diff;
+      }
+    }
+    return { hours: Math.round((minutes / 60) * 10) / 10, days };
+  }
+
+  // ---------- the main answer ----------
+  async getOverview(email) {
+    if (!email) throw new HttpError(400, 'A valid email is required.');
+    const user = await this.users.findOne({ email });
+    if (!user) throw new HttpError(404, 'User not found.');
+
+    const all = await this.sessions
+      .find({ $or: [{ learnerEmail: email }, { teacherEmail: email }], status: { $in: ['pending', 'accepted', 'completed'] } })
+      .limit(500)
+      .toArray();
+
+    const iTeach = (s) => s.teacherEmail === email;
+    const completed = all.filter((s) => s.status === 'completed');
+    const accepted = all.filter((s) => s.status === 'accepted');
+    const pending = all.filter((s) => s.status === 'pending');
+    const doneAt = (s) => OverviewService.bdDay(s.completedAt ?? s.updatedAt ?? s.createdAt);
+    const credit = (s) => (iTeach(s) ? Number(s.creditReward ?? OverviewService.REWARD) : -Number(s.creditCost ?? OverviewService.COST));
+    const hours = (list) => Math.round((list.reduce((t, s) => t + Number(s.durationMinutes ?? 60), 0) / 60) * 10) / 10;
+
+    const taught = completed.filter(iTeach);
+    const learned = completed.filter((s) => !iTeach(s));
+    const monthNow = OverviewService.bdDay(Date.now()).slice(0, 7);
+    const today = OverviewService.bdDay(Date.now());
+    const weekAgo = OverviewService.bdDay(Date.now() - 7 * 86400000);
+
+    // ---------- credits ----------
+    const balance = Number(user?.credits ?? 0);
+    const reserved = all
+      .filter((s) => s.learnerEmail === email && ['pending', 'accepted'].includes(s.status))
+      .reduce((t, s) => t + Number(s.creditCost ?? OverviewService.COST), 0);
+    const change7days = completed.filter((s) => (doneAt(s) ?? '') > weekAgo).reduce((t, s) => t + credit(s), 0);
+
+    // ---------- upcoming sessions ----------
+    const now = Date.now();
+    const upcomingAll = accepted
+      .filter((s) => OverviewService.startOf(s).getTime() > now)
+      .sort((a, b) => OverviewService.startOf(a) - OverviewService.startOf(b));
+    const upcoming = upcomingAll.slice(0, 5).map((s) => ({
+      id: s.id,
+      topic: s.topic,
+      date: s.date,
+      startTime: s.startTime,
+      durationMinutes: s.durationMinutes,
+      mode: s.mode,
+      myRole: iTeach(s) ? 'teacher' : 'learner',
+      otherName: iTeach(s) ? s.learnerName : s.teacherName,
+      otherGender: iTeach(s) ? s.learnerGender : s.teacherGender,
+      meeting: s.meeting ?? null,
+      startAt: OverviewService.startOf(s).toISOString(),
+    }));
+    const pendingIncoming = pending.filter((s) => iTeach(s) && OverviewService.startOf(s).getTime() > now).length;
+    const pendingOutgoing = pending.filter((s) => !iTeach(s)).length;
+
+    // ---------- charts ----------
+    const months = OverviewService.monthBuckets(OverviewService.MONTHS).map((m) => ({ ...m, taught: 0, learned: 0 }));
+    const weeks = OverviewService.weekBuckets(OverviewService.WEEKS).map((w) => ({ ...w, earned: 0, spent: 0 }));
+    for (const s of completed) {
+      const day = doneAt(s);
+      if (!day) continue;
+      const month = months.find((m) => m.key === day.slice(0, 7));
+      if (month) iTeach(s) ? (month.taught += 1) : (month.learned += 1);
+      const week = weeks.find((w) => day >= w.start && day <= w.end);
+      if (week) credit(s) > 0 ? (week.earned += credit(s)) : (week.spent += Math.abs(credit(s)));
+    }
+
+    const busy = Object.fromEntries(OverviewService.WEEK_DAYS.map((d) => [d, 0]));
+    for (const s of [...completed, ...accepted]) busy[OverviewService.dayKey(s.date)] += 1;
+    const busiestDays = OverviewService.WEEK_DAYS.map((day) => ({ day, count: busy[day] }));
+
+    const topicMap = new Map();
+    for (const s of [...completed, ...accepted]) {
+      const key = String(s.topic).toLowerCase();
+      const row = topicMap.get(key) ?? { name: s.topic, taught: 0, learned: 0 };
+      iTeach(s) ? (row.taught += 1) : (row.learned += 1);
+      topicMap.set(key, row);
+    }
+    const topSkills = [...topicMap.values()].sort((a, b) => b.taught + b.learned - (a.taught + a.learned)).slice(0, 6);
+
+    // ---------- ratings & reviews ----------
+    const reviews = await this.reviews.find({ revieweeEmail: email }).limit(500).toArray();
+    const distribution = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
+    reviews.forEach((r) => {
+      if (distribution[r.rating] !== undefined) distribution[r.rating] += 1;
+    });
+    const average = reviews.length > 0 ? Math.round((reviews.reduce((t, r) => t + r.rating, 0) / reviews.length) * 10) / 10 : 0;
+    const recentReviews = [...reviews]
+      .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
+      .slice(0, 4)
+      .map((r) => ({
+        id: r.id,
+        rating: r.rating,
+        comment: r.comment ?? '',
+        topic: r.topic ?? '',
+        reviewerName: r.reviewerName ?? 'Student',
+        reviewerGender: r.reviewerGender ?? '',
+        createdAt: r.createdAt,
+      }));
+
+    // completed sessions I have not rated yet
+    const myReviews = await this.reviews.find({ reviewerEmail: email }).limit(500).toArray();
+    const rated = new Set(myReviews.map((r) => r.sessionId));
+    const toReview = completed
+      .filter((s) => !rated.has(s.id))
+      .sort((a, b) => String(doneAt(b)).localeCompare(String(doneAt(a))))
+      .slice(0, 5)
+      .map((s) => ({
+        sessionId: s.id,
+        topic: s.topic,
+        date: s.date,
+        myRole: iTeach(s) ? 'teacher' : 'learner',
+        otherName: iTeach(s) ? s.learnerName : s.teacherName,
+        otherGender: iTeach(s) ? s.learnerGender : s.teacherGender,
+      }));
+
+    // ---------- suggestions: students who teach what I want to learn ----------
+    const myLearn = OverviewService.names(user?.skillsToLearn);
+    let suggestions = [];
+    if (myLearn.length > 0) {
+      const patterns = myLearn.map((n) => new RegExp(`^${n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i'));
+      const docs = await this.users
+        .find(
+          { email: { $ne: email }, role: 'user', status: { $ne: 'suspended' }, skillsToTeach: { $in: patterns } },
+          { projection: { email: 1, name: 1, gender: 1, university: 1, department: 1, skillsToTeach: 1 } }
+        )
+        .limit(20)
+        .toArray();
+      const wanted = myLearn.map((n) => n.toLowerCase());
+      suggestions = docs
+        .map((d) => ({
+          email: d.email,
+          name: d?.name ?? 'Student',
+          gender: d?.gender ?? '',
+          university: d?.university ?? '',
+          department: d?.department ?? '',
+          matchedSkills: OverviewService.names(d?.skillsToTeach).filter((s) => wanted.includes(s.toLowerCase())),
+        }))
+        .sort((a, b) => b.matchedSkills.length - a.matchedSkills.length)
+        .slice(0, 4);
+    }
+
+    // ---------- availability summary ----------
+    const teachTime = OverviewService.availabilityHours(user?.availability?.teach);
+    const learnTime = OverviewService.availabilityHours(user?.availability?.learn);
+
+    return {
+      profile: {
+        name: user?.name ?? 'Student',
+        gender: user?.gender ?? '',
+        university: user?.university ?? '',
+        department: user?.department ?? '',
+        headline: user?.headline ?? '',
+        completeness: OverviewService.completeness(user),
+      },
+      kpis: {
+        credits: { balance, reserved, available: balance - reserved, change7days },
+        taught: { total: taught.length, thisMonth: taught.filter((s) => (doneAt(s) ?? '').startsWith(monthNow)).length, hours: hours(taught) },
+        learned: { total: learned.length, thisMonth: learned.filter((s) => (doneAt(s) ?? '').startsWith(monthNow)).length, hours: hours(learned) },
+        rating: { average, count: reviews.length },
+        nextSession: upcoming[0] ?? null,
+      },
+      waiting: { pendingIncoming, pendingOutgoing },
+      upcoming,
+      skills: { teach: OverviewService.names(user?.skillsToTeach).slice(0, 12), learn: OverviewService.names(user?.skillsToLearn).slice(0, 12) },
+      charts: { months, weeks, busiestDays, topSkills },
+      rating: { average, count: reviews.length, distribution, recent: recentReviews },
+      toReview,
+      suggestions,
+      availability: { teachHours: teachTime.hours, teachDays: teachTime.days, learnHours: learnTime.hours, learnDays: learnTime.days },
+      today,
+    };
+  }
+}
+
+// ---------------------------------------------------------------------
+// ReviewService: rate the other student after a COMPLETED session
+// ---------------------------------------------------------------------
+class ReviewService {
+  static MAX_COMMENT = 300;
+
+  constructor(usersCollection, sessionsCollection, reviewsCollection, notifier) {
+    this.users = usersCollection;
+    this.sessions = sessionsCollection;
+    this.reviews = reviewsCollection;
+    this.notifier = notifier; // the NotificationService from sessions.backend.js (optional)
+  }
+
+  async createReview(email, body = {}) {
+    if (!email) throw new HttpError(400, 'A valid email is required.');
+    const me = await this.users.findOne({ email });
+    if (!me) throw new HttpError(404, 'User not found.');
+
+    // 1) check what the browser sent
+    const sessionId = typeof body?.sessionId === 'string' ? body.sessionId.trim() : '';
+    const rating = Number(body?.rating);
+    const comment = typeof body?.comment === 'string' ? body.comment.trim() : '';
+    if (!sessionId) throw new HttpError(400, 'Please choose a session to review.');
+    if (!Number.isInteger(rating) || rating < 1 || rating > 5) throw new HttpError(400, 'Rating must be a whole number from 1 to 5.');
+    if (comment.length > ReviewService.MAX_COMMENT) {
+      throw new HttpError(400, `Comment can be at most ${ReviewService.MAX_COMMENT} characters.`);
+    }
+
+    // 2) the session must be mine and completed
+    const session = await this.sessions.findOne({ id: sessionId });
+    const iTeach = session?.teacherEmail === email;
+    const iLearn = session?.learnerEmail === email;
+    if (!session || (!iTeach && !iLearn)) throw new HttpError(404, 'Session not found.');
+    if (session.status !== 'completed') throw new HttpError(400, 'You can review a session after it is completed.');
+
+    // 3) only once
+    if (await this.reviews.findOne({ sessionId, reviewerEmail: email })) {
+      throw new HttpError(409, 'You already reviewed this session.');
+    }
+
+    // 4) save it
+    const review = {
+      id: makeUuid(),
+      sessionId,
+      reviewerEmail: email,
+      reviewerName: me?.name ?? 'Student',
+      reviewerGender: me?.gender ?? '',
+      revieweeEmail: iTeach ? session.learnerEmail : session.teacherEmail,
+      revieweeName: iTeach ? session.learnerName : session.teacherName,
+      rating,
+      comment,
+      topic: session.topic,
+      createdAt: new Date(),
+    };
+    await this.reviews.insertOne(review);
+
+    // 5) tell the other student
+    if (this.notifier?.notify) {
+      await this.notifier.notify(review.revieweeEmail, {
+        type: 'review_received',
+        title: 'New review',
+        message: `${review.reviewerName} rated you ${rating} ${rating === 1 ? 'star' : 'stars'} for "${session.topic}".`,
+        sessionId,
+      });
+    }
+    return { id: review.id, sessionId, rating, comment };
+  }
+}
+
+
+// =====================================================================
+//  PART 3 — ROUTES  (inside run(), right after your sessions routes)
+// =====================================================================
+const overviewService = new OverviewService(usersCollection, sessionsCollection, reviewsCollection);
+const reviewService = new ReviewService(usersCollection, sessionsCollection, reviewsCollection, notificationService);
+
+// GET /overview/:email  -> everything for the Overview page
+app.get('/overview/:email', async (req, res) => {
+  try {
+    res.send(await overviewService.getOverview(getEmail(req)));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// POST /reviews/:email  -> rate the other student after a completed session
+app.post('/reviews/:email', async (req, res) => {
+  try {
+    res.status(201).send(await reviewService.createReview(getEmail(req), req?.body));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
     // =================================================================
     //  SERVER START
     // =================================================================

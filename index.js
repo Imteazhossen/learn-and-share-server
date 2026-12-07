@@ -4128,6 +4128,316 @@ app.delete('/admin/sessions/:email/:sessionId', async (req, res) => {
   }
 });
 
+
+// =====================================================================
+//  LEARN&SHARE — ADMIN OVERVIEW PAGE  (BACKEND, copy-paste only)
+// =====================================================================
+//  Paste in 2 places:
+//    PART A -> class : ABOVE run(), BELOW the OverviewService class from
+//                      overview.backend.js (it EXTENDS that class, so it
+//                      must be written after it)
+//    PART B -> route : INSIDE run(), right AFTER your overview routes
+//
+//  Needs things you already have:
+//    OverviewService (overview.backend.js), usersCollection, sessionsCollection,
+//    reviewsCollection, creditRequestsCollection, HttpError, getEmail, sendError
+//  Optional: SkillCategorizer (explore.backend.js) - used for the skill
+//    category chart. Without it every skill is counted as "Other".
+//
+//  ONE route:  GET /admin/overview/:email   (":email" = the ADMIN's email)
+//  Nothing new is saved. Everything is worked out from your collections.
+//
+//  WHAT THE ADMIN PAGE GETS
+//    kpis       students, sessions, rating, credits
+//    attention  things that need the admin (credit requests waiting,
+//               sessions waiting to be completed, old requests, low ratings...)
+//    charts     months (new students / completed sessions / requested),
+//               weeks (credits granted vs earned by teaching),
+//               pipeline (sessions by status), heatmap (when students meet),
+//               categories + skillMarket + skillGaps (supply and demand)
+//    rating     platform average, 1-5 distribution, latest reviews
+//    upcoming   the next accepted sessions on the whole platform
+//    leaders    top teachers and top learners
+//    activity   latest happenings (joined, completed, credits, reviews)
+//    admin      the admin's own name and skills ("my skills")
+//
+//  SECURITY NOTE: the route first checks that the email belongs to a user
+//  with role "admin" (otherwise HTTP 403, and your useAxiosSecure sends the
+//  person to /forbidden). Because you chose not to use login tokens, the
+//  server trusts that email. Before a real launch, add a token check in
+//  front of the /admin routes.
+//
+//  OOP / SOLID used here:
+//    - AdminOverviewService EXTENDS OverviewService (inheritance): it
+//      re-uses the date helpers (bdDay, weekBuckets, monthBuckets, ...)
+//      and adds the platform-wide sums.
+//    - Route: ONLY receives the request and sends the answer.
+// =====================================================================
+
+
+// =====================================================================
+//  PART A — CLASS  (above run(), below OverviewService)
+// =====================================================================
+class AdminOverviewService extends OverviewService {
+  static BANDS = ['Morning', 'Afternoon', 'Evening', 'Night']; // 5-12, 12-17, 17-21, 21-5
+  static STALE_DAYS = 3;
+
+  constructor(usersCollection, sessionsCollection, reviewsCollection, creditRequestsCollection) {
+    super(usersCollection, sessionsCollection, reviewsCollection); // sets this.users / this.sessions / this.reviews
+    this.creditRequests = creditRequestsCollection;
+  }
+
+  // Only real admins may see this page
+  async requireAdmin(email) {
+    if (!email) throw new HttpError(400, 'A valid email is required.');
+    const admin = await this.users.findOne({ email, role: 'admin' });
+    if (!admin) throw new HttpError(403, 'Only admins can open the admin overview.');
+    return admin;
+  }
+
+  // "18:30" -> 2 (which part of the day: 0 morning, 1 afternoon, 2 evening, 3 night)
+  static bandOf(time) {
+    const hour = Number(String(time ?? '').split(':')[0]);
+    if (hour >= 5 && hour < 12) return 0;
+    if (hour >= 12 && hour < 17) return 1;
+    if (hour >= 17 && hour < 21) return 2;
+    return 3;
+  }
+
+  static categoryOf(name) {
+    return typeof SkillCategorizer !== 'undefined' ? SkillCategorizer.categoryOf(name) : 'Other';
+  }
+
+  // ---------- the main answer ----------
+  async getAdminOverview(email) {
+    const admin = await this.requireAdmin(email);
+
+    const [students, sessions, reviews, requests] = await Promise.all([
+      this.users.find({ role: 'user' }).limit(5000).toArray(),
+      this.sessions.find({}).limit(5000).toArray(),
+      this.reviews.find({}).limit(5000).toArray(),
+      this.creditRequests.find({}).limit(3000).toArray(),
+    ]);
+
+    const now = Date.now();
+    const bd = OverviewService.bdDay;
+    const today = bd(now);
+    const weekAgo = bd(now - 7 * 86400000);
+    const monthAgo = bd(now - 30 * 86400000);
+    const monthNow = today.slice(0, 7);
+    const joinedDay = (u) => bd(u.created_at ?? u.createdAt);
+    const doneDay = (s) => bd(s.completedAt ?? s.updatedAt ?? s.createdAt);
+    const startMs = (s) => OverviewService.startOf(s).getTime();
+    const sum = (list, pick) => list.reduce((t, x) => t + Number(pick(x) ?? 0), 0);
+
+    // ---------- sessions ----------
+    const by = (status) => sessions.filter((s) => s.status === status);
+    const completed = by('completed');
+    const accepted = by('accepted');
+    const pending = by('pending');
+    const upcomingAll = accepted.filter((s) => startMs(s) > now).sort((a, b) => startMs(a) - startMs(b));
+    const awaitingCompletion = accepted.filter((s) => startMs(s) <= now);
+    const stalePending = pending.filter((s) => now - new Date(s.createdAt).getTime() > AdminOverviewService.STALE_DAYS * 86400000);
+    const activeEmails = new Set();
+    sessions
+      .filter((s) => ['accepted', 'completed'].includes(s.status) && String(s.date) >= monthAgo)
+      .forEach((s) => {
+        activeEmails.add(s.learnerEmail);
+        activeEmails.add(s.teacherEmail);
+      });
+
+    // ---------- credit requests ----------
+    const granted = (r) => r.grantedAmount ?? r.amount;
+    const approved = requests.filter((r) => r.status === 'approved');
+    const pendingRequests = requests.filter((r) => r.status === 'pending' && !r.archived);
+    const oldestPending = pendingRequests.map((r) => new Date(r.createdAt).getTime()).sort((a, b) => a - b)[0];
+    const oldestDays = oldestPending ? Math.floor((now - oldestPending) / 86400000) : 0;
+
+    // ---------- ratings ----------
+    const distribution = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
+    reviews.forEach((r) => {
+      if (distribution[r.rating] !== undefined) distribution[r.rating] += 1;
+    });
+    const average = reviews.length > 0 ? Math.round((sum(reviews, (r) => r.rating) / reviews.length) * 10) / 10 : 0;
+    const lowRecent = reviews.filter((r) => r.rating <= 2 && bd(r.createdAt) >= monthAgo);
+
+    // ---------- charts: months and weeks ----------
+    const months = OverviewService.monthBuckets(OverviewService.MONTHS).map((m) => ({ ...m, newStudents: 0, completed: 0, requested: 0 }));
+    students.forEach((u) => {
+      const slot = months.find((m) => m.key === (joinedDay(u) ?? '').slice(0, 7));
+      if (slot) slot.newStudents += 1;
+    });
+    completed.forEach((s) => {
+      const slot = months.find((m) => m.key === (doneDay(s) ?? '').slice(0, 7));
+      if (slot) slot.completed += 1;
+    });
+    sessions.forEach((s) => {
+      const slot = months.find((m) => m.key === (bd(s.createdAt) ?? '').slice(0, 7));
+      if (slot) slot.requested += 1;
+    });
+
+    const weeks = OverviewService.weekBuckets(OverviewService.WEEKS).map((w) => ({ ...w, granted: 0, exchanged: 0 }));
+    approved.forEach((r) => {
+      const day = bd(r.respondedAt ?? r.createdAt);
+      const slot = weeks.find((w) => day >= w.start && day <= w.end);
+      if (slot) slot.granted += Number(granted(r) ?? 0);
+    });
+    completed.forEach((s) => {
+      const day = doneDay(s);
+      const slot = weeks.find((w) => day >= w.start && day <= w.end);
+      if (slot) slot.exchanged += Number(s.creditReward ?? OverviewService.REWARD);
+    });
+
+    // ---------- heatmap: weekday x part of the day ----------
+    const grid = OverviewService.WEEK_DAYS.map(() => AdminOverviewService.BANDS.map(() => 0));
+    [...completed, ...accepted].forEach((s) => {
+      const row = OverviewService.WEEK_DAYS.indexOf(OverviewService.dayKey(s.date));
+      if (row >= 0) grid[row][AdminOverviewService.bandOf(s.startTime)] += 1;
+    });
+
+    // ---------- skills: supply (teach) and demand (learn) ----------
+    const market = new Map();
+    const marketRow = (name) => {
+      const key = name.toLowerCase();
+      if (!market.has(key)) market.set(key, { name, teachers: 0, learners: 0 });
+      return market.get(key);
+    };
+    const categories = new Map();
+    const categoryRow = (name) => {
+      if (!categories.has(name)) categories.set(name, { name, teach: 0, learn: 0 });
+      return categories.get(name);
+    };
+    students.forEach((u) => {
+      OverviewService.names(u.skillsToTeach).forEach((n) => {
+        marketRow(n).teachers += 1;
+        categoryRow(AdminOverviewService.categoryOf(n)).teach += 1;
+      });
+      OverviewService.names(u.skillsToLearn).forEach((n) => {
+        marketRow(n).learners += 1;
+        categoryRow(AdminOverviewService.categoryOf(n)).learn += 1;
+      });
+    });
+    const marketList = [...market.values()];
+
+    // ---------- leaderboards ----------
+    const ratingOf = (emailAddress) => {
+      const mine = reviews.filter((r) => r.revieweeEmail === emailAddress);
+      return { average: mine.length ? Math.round((sum(mine, (r) => r.rating) / mine.length) * 10) / 10 : 0, count: mine.length };
+    };
+    const tally = (list, emailKey, nameKey, genderKey) => {
+      const map = new Map();
+      list.forEach((s) => {
+        const row = map.get(s[emailKey]) ?? { email: s[emailKey], name: s[nameKey] ?? 'Student', gender: s[genderKey] ?? '', count: 0 };
+        row.count += 1;
+        map.set(s[emailKey], row);
+      });
+      return [...map.values()];
+    };
+    const teachers = tally(completed, 'teacherEmail', 'teacherName', 'teacherGender')
+      .map((t) => ({ name: t.name, gender: t.gender, taught: t.count, rating: ratingOf(t.email) }))
+      .sort((a, b) => b.taught - a.taught || b.rating.average - a.rating.average)
+      .slice(0, 5);
+    const learners = tally(completed, 'learnerEmail', 'learnerName', 'learnerGender')
+      .map((t) => ({ name: t.name, gender: t.gender, learned: t.count }))
+      .sort((a, b) => b.learned - a.learned)
+      .slice(0, 5);
+
+    // ---------- upcoming sessions (whole platform) ----------
+    const upcoming = upcomingAll.slice(0, 6).map((s) => ({
+      id: s.id,
+      topic: s.topic,
+      date: s.date,
+      startTime: s.startTime,
+      durationMinutes: s.durationMinutes,
+      mode: s.mode,
+      teacherName: s.teacherName,
+      teacherGender: s.teacherGender ?? '',
+      learnerName: s.learnerName,
+      learnerGender: s.learnerGender ?? '',
+      hasMeeting: Boolean(s.meeting?.link || s.meeting?.location),
+    }));
+
+    // ---------- latest activity ----------
+    const activity = [
+      ...students.map((u) => ({ type: 'student_joined', title: `${u.name ?? 'A student'} joined`, text: u.university ? `from ${u.university}` : 'New student', at: u.created_at ?? u.createdAt })),
+      ...completed.map((s) => ({ type: 'session_completed', title: `${s.teacherName} taught “${s.topic}”`, text: `to ${s.learnerName}`, at: s.completedAt ?? s.updatedAt })),
+      ...requests.filter((r) => r.respondedAt && r.status !== 'pending').map((r) => ({ type: 'credit_decision', title: `${r.status === 'approved' ? 'Credits approved' : 'Credits declined'} for ${r.name ?? 'a student'}`, text: r.status === 'approved' ? `+${granted(r)} credits` : `${r.amount} credits asked`, at: r.respondedAt })),
+      ...reviews.map((r) => ({ type: 'review', title: `${r.reviewerName ?? 'A student'} rated ${r.revieweeName ?? 'a student'}`, text: `${r.rating} ${r.rating === 1 ? 'star' : 'stars'}${r.topic ? ` · ${r.topic}` : ''}`, at: r.createdAt })),
+    ]
+      .filter((a) => a.at && !Number.isNaN(new Date(a.at).getTime()))
+      .sort((a, b) => new Date(b.at) - new Date(a.at))
+      .slice(0, 10);
+
+    // ---------- things that need the admin ----------
+    const suspended = students.filter((u) => u.status === 'suspended').length;
+    const attention = [
+      { key: 'credit_requests', label: 'Credit requests waiting', hint: oldestDays > 0 ? `The oldest has waited ${oldestDays} ${oldestDays === 1 ? 'day' : 'days'}` : 'Waiting for a decision', count: pendingRequests.length, level: oldestDays >= AdminOverviewService.STALE_DAYS ? 'high' : 'medium', path: '/dashboard/creditRequests' },
+      { key: 'awaiting_completion', label: 'Sessions not marked completed', hint: 'The time has passed but they are still "accepted"', count: awaitingCompletion.length, level: 'medium', path: '/dashboard/manageSessions' },
+      { key: 'stale_requests', label: 'Session requests with no reply', hint: `Waiting more than ${AdminOverviewService.STALE_DAYS} days`, count: stalePending.length, level: 'medium', path: '/dashboard/manageSessions' },
+      { key: 'low_ratings', label: 'Low ratings this month', hint: '1 or 2 star reviews to look at', count: lowRecent.length, level: 'high', path: '/dashboard/manageUsers' },
+      { key: 'suspended', label: 'Suspended students', hint: 'Accounts currently blocked', count: suspended, level: 'info', path: '/dashboard/manageUsers' },
+    ].filter((item) => item.count > 0);
+
+    return {
+      admin: {
+        name: admin?.name ?? 'Admin',
+        gender: admin?.gender ?? '',
+        skills: { teach: OverviewService.names(admin?.skillsToTeach).slice(0, 12), learn: OverviewService.names(admin?.skillsToLearn).slice(0, 12) },
+      },
+      kpis: {
+        students: { total: students.length, suspended, newThisWeek: students.filter((u) => (joinedDay(u) ?? '') > weekAgo).length, newThisMonth: students.filter((u) => (joinedDay(u) ?? '').startsWith(monthNow)).length, active30: [...activeEmails].filter((e) => students.some((u) => u.email === e)).length },
+        sessions: { total: sessions.length, upcoming: upcomingAll.length, today: accepted.filter((s) => s.date === today).length, completed: completed.length, completedThisMonth: completed.filter((s) => (doneDay(s) ?? '').startsWith(monthNow)).length, pending: pending.length, awaitingCompletion: awaitingCompletion.length },
+        rating: { average, count: reviews.length },
+        credits: {
+          circulating: sum(students, (u) => u.credits),
+          grantedTotal: sum(approved, granted),
+          grantedThisMonth: sum(approved.filter((r) => (bd(r.respondedAt ?? r.createdAt) ?? '').startsWith(monthNow)), granted),
+          pendingRequests: pendingRequests.length,
+          pendingCredits: sum(pendingRequests, (r) => r.amount),
+        },
+      },
+      attention,
+      charts: {
+        months,
+        weeks,
+        pipeline: { pending: pending.length, accepted: accepted.length, completed: completed.length, rejected: by('rejected').length, cancelled: by('cancelled').length },
+        heatmap: { days: OverviewService.WEEK_DAYS, bands: AdminOverviewService.BANDS, cells: grid },
+        categories: [...categories.values()].sort((a, b) => b.teach + b.learn - (a.teach + a.learn)),
+        skillMarket: [...marketList].sort((a, b) => b.teachers + b.learners - (a.teachers + a.learners)).slice(0, 8),
+        skillGaps: marketList.filter((m) => m.learners > m.teachers).sort((a, b) => b.learners - b.teachers - (a.learners - a.teachers)).slice(0, 5),
+      },
+      rating: {
+        average,
+        count: reviews.length,
+        distribution,
+        recent: [...reviews]
+          .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
+          .slice(0, 5)
+          .map((r) => ({ id: r.id, rating: r.rating, comment: r.comment ?? '', topic: r.topic ?? '', reviewerName: r.reviewerName ?? 'Student', reviewerGender: r.reviewerGender ?? '', revieweeName: r.revieweeName ?? 'Student', createdAt: r.createdAt, low: r.rating <= 2 })),
+      },
+      upcoming,
+      leaders: { teachers, learners },
+      activity,
+      today,
+    };
+  }
+}
+
+
+// =====================================================================
+//  PART B — ROUTE  (inside run(), right after your overview routes)
+// =====================================================================
+const adminOverviewService = new AdminOverviewService(usersCollection, sessionsCollection, reviewsCollection, creditRequestsCollection);
+
+// GET /admin/overview/:email  -> everything for the Admin Overview page
+app.get('/admin/overview/:email', async (req, res) => {
+  try {
+    res.send(await adminOverviewService.getAdminOverview(getEmail(req)));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
     // =================================================================
     //  SERVER START
     // =================================================================

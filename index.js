@@ -2735,6 +2735,1399 @@ app.post('/reviews/:email', async (req, res) => {
   }
 });
 
+// =====================================================================
+//  LEARN&SHARE — ADMIN CREDIT REQUESTS PAGE  (BACKEND, copy-paste only)
+// =====================================================================
+//  Paste in 2 places:
+//    PART A -> classes: ABOVE run()   (below the sessions classes)
+//    PART B -> routes : INSIDE run(), right AFTER your sessions routes
+//
+//  Needs things you already have:
+//    usersCollection, sessionsCollection, creditRequestsCollection,
+//    HttpError, getEmail, sendError, makeUuid (sessions.backend.js),
+//    notificationService (sessions.backend.js)
+//
+//  WHAT THE ADMIN CAN DO
+//    GET    /admin/credit-requests/:email                 list + stats (filters, search, sort, paging)
+//    PATCH  /admin/credit-requests/:email/:id/:action     approve | decline | reopen
+//    DELETE /admin/credit-requests/:email/:id             delete a request
+//    POST   /admin/credit-requests/:email/bulk            approve / decline / delete many
+//    POST   /admin/credit-requests/:email/grant           give credits to a student directly
+//    GET    /admin/credit-requests/:email/students?q=     find a student for a direct grant
+//    (":email" is the ADMIN's own email, like the other routes.)
+//
+//  HOW A REQUEST LOOKS (collection "creditRequests"):
+//    id, email, name, amount (asked), reason, status, createdAt            <- made by the student
+//    status = "pending" | "approved" | "rejected" (shown as "Declined")
+//    grantedAmount, adminNote, declineReason, respondedAt, respondedBy,
+//    respondedByName, source ("student" | "admin"), archived               <- added by the admin
+//
+//  WHAT HAPPENS ON APPROVE
+//    1) the request is marked "approved" (only if it is still "pending",
+//       so two clicks can never pay twice)
+//    2) users.credits goes up by the granted amount
+//    3) if step 2 fails, step 1 is undone
+//    4) the student gets a notification
+//  The student's Wallet shows it as "Credits from admin" automatically.
+//
+//  DELETE RULES (so wallets never lose their history):
+//    - pending / declined requests are deleted for good
+//    - APPROVED requests are only ARCHIVED (hidden from this list). The
+//      credits already given stay with the student and in their wallet.
+//
+//  OLD REQUESTS: requests made before this page existed have no "id".
+//  This code gives them one the first time they appear in the list.
+//
+//  SECURITY NOTE: every route first checks that the email belongs to a user
+//  with role "admin" in the users collection (otherwise HTTP 403, and your
+//  useAxiosSecure sends the person to /forbidden). Because you chose not to
+//  use login tokens, the server trusts that email. Before a real launch,
+//  add a token check in front of the /admin routes.
+//
+//  OOP / SOLID used here:
+//    - CreditAction (parent) -> ApproveAction / DeclineAction / ReopenAction
+//        POLYMORPHISM: the service just calls action.apply(...).
+//    - CreditRequestAdminService : ONLY database work for this page
+//    - Routes                    : ONLY receive the request and send the answer
+// =====================================================================
+
+
+// =====================================================================
+//  PART A — CLASSES  (above run(), below the sessions classes)
+// =====================================================================
+
+// ---------------------------------------------------------------------
+// CreditAction (PARENT): one thing an admin can do to a request.
+// Children: ApproveAction, DeclineAction, ReopenAction.
+// ---------------------------------------------------------------------
+class CreditAction {
+  static MAX_GRANT = 200; // most credits one approval / grant can give
+
+  constructor({ name, allowedStatuses }) {
+    this.name = name;
+    this.allowedStatuses = allowedStatuses;
+  }
+
+  static text(value, max = 200) {
+    return (typeof value === 'string' ? value.trim() : '').slice(0, max + 1);
+  }
+
+  // Can this action happen in the request's current status?
+  checkStatus(request) {
+    if (!this.allowedStatuses.includes(request.status)) {
+      throw new HttpError(409, `This request is already ${request.status === 'rejected' ? 'declined' : request.status}.`);
+    }
+  }
+
+  // Children must write this. It returns:
+  //   { status, set: {...}, revertSet?: {...}, afterSave?: async () => {}, notify?: [...] }
+  async apply() {
+    throw new Error('apply() must be written in the child class.');
+  }
+}
+
+// APPROVE: give credits (the admin may change the amount)
+class ApproveAction extends CreditAction {
+  constructor() {
+    super({ name: 'approve', allowedStatuses: ['pending'] });
+  }
+
+  async apply({ request, body, admin, service }) {
+    const amount = Number(body?.amount ?? request.amount);
+    const note = CreditAction.text(body?.note);
+    if (!Number.isInteger(amount) || amount < 1 || amount > CreditAction.MAX_GRANT) {
+      throw new HttpError(400, `Amount must be a whole number from 1 to ${CreditAction.MAX_GRANT}.`);
+    }
+    if (note.length > 200) throw new HttpError(400, 'Note can be at most 200 characters.');
+
+    const changed = amount !== Number(request.amount);
+    return {
+      status: 'approved',
+      set: {
+        grantedAmount: amount,
+        adminNote: note,
+        declineReason: '',
+        respondedAt: new Date(),
+        respondedBy: admin.email,
+        respondedByName: admin?.name ?? 'Admin',
+      },
+      revertSet: { grantedAmount: null, adminNote: '', respondedAt: null, respondedBy: null, respondedByName: '' },
+      // runs AFTER the status was saved; if it fails the status is rolled back
+      afterSave: () => service.addCredits(request.email, amount),
+      notify: [
+        {
+          to: request.email,
+          type: 'credit_approved',
+          title: 'Credits added',
+          message: `${admin?.name ?? 'The admin'} approved your request: +${amount} credits${changed ? ` (you asked for ${request.amount})` : ''}.${note ? ` Note: ${note}` : ''}`,
+        },
+      ],
+    };
+  }
+}
+
+// DECLINE: say no (with an optional reason the student will read)
+class DeclineAction extends CreditAction {
+  constructor() {
+    super({ name: 'decline', allowedStatuses: ['pending'] });
+  }
+
+  async apply({ request, body, admin }) {
+    const reason = CreditAction.text(body?.reason ?? body?.note);
+    if (reason.length > 200) throw new HttpError(400, 'Reason can be at most 200 characters.');
+
+    return {
+      status: 'rejected',
+      set: {
+        declineReason: reason,
+        adminNote: '',
+        grantedAmount: null,
+        respondedAt: new Date(),
+        respondedBy: admin.email,
+        respondedByName: admin?.name ?? 'Admin',
+      },
+      revertSet: { declineReason: '', respondedAt: null, respondedBy: null, respondedByName: '' },
+      notify: [
+        {
+          to: request.email,
+          type: 'credit_declined',
+          title: 'Credit request declined',
+          message: `Your request for ${request.amount} credits was declined.${reason ? ` Reason: ${reason}` : ''}`,
+        },
+      ],
+    };
+  }
+}
+
+// REOPEN: bring a declined request back to "pending"
+class ReopenAction extends CreditAction {
+  constructor() {
+    super({ name: 'reopen', allowedStatuses: ['rejected'] });
+  }
+
+  async apply() {
+    return {
+      status: 'pending',
+      set: { declineReason: '', adminNote: '', grantedAmount: null, respondedAt: null, respondedBy: null, respondedByName: '' },
+      revertSet: {},
+    };
+  }
+}
+
+// One ready-made object per action (the URL says which one to use)
+const CREDIT_ACTIONS = {
+  approve: new ApproveAction(),
+  decline: new DeclineAction(),
+  reopen: new ReopenAction(),
+};
+
+// ---------------------------------------------------------------------
+// CreditRequestAdminService: all database work for the admin page
+// ---------------------------------------------------------------------
+class CreditRequestAdminService {
+  static STATUSES = ['pending', 'approved', 'rejected'];
+  static MAX_PAGE_SIZE = 30;
+  static MAX_BULK = 50;
+
+  constructor(usersCollection, sessionsCollection, creditRequestsCollection, notifier) {
+    this.users = usersCollection;
+    this.sessions = sessionsCollection;
+    this.requests = creditRequestsCollection;
+    this.notifier = notifier; // the NotificationService from sessions.backend.js
+  }
+
+  // Only real admins may use the credit desk
+  async requireAdmin(email) {
+    if (!email) throw new HttpError(400, 'A valid email is required.');
+    const admin = await this.users.findOne({ email, role: 'admin' });
+    if (!admin) throw new HttpError(403, 'Only admins can use the credit desk.');
+    return admin;
+  }
+
+  // Adds (or removes, with a minus) credits. Fails if the student does not exist.
+  async addCredits(email, amount) {
+    const result = await this.users.updateOne({ email }, { $inc: { credits: amount } });
+    if (!result?.matchedCount) throw new HttpError(404, 'That student account no longer exists.');
+  }
+
+  async notify(to, note) {
+    if (this.notifier?.notify) await this.notifier.notify(to, note);
+  }
+
+  static docId(request) {
+    return request?.id ?? String(request?._id);
+  }
+
+  // Old requests have no "id" yet: give them one (once)
+  async ensureIds(docs) {
+    for (const doc of docs) {
+      if (!doc.id) {
+        doc.id = makeUuid();
+        await this.requests.updateOne({ _id: doc._id }, { $set: { id: doc.id } });
+      }
+    }
+  }
+
+  // ---------- list + stats ----------
+  async list(adminEmail, query = {}) {
+    await this.requireAdmin(adminEmail);
+
+    const status = CreditRequestAdminService.STATUSES.includes(query?.status) ? query.status : '';
+    const q = CreditAction.text(query?.q, 40);
+    const sortKey = ['oldest', 'amount'].includes(query?.sort) ? query.sort : 'newest';
+    const limit = Math.min(Math.max(parseInt(query?.limit, 10) || 10, 1), CreditRequestAdminService.MAX_PAGE_SIZE);
+    const page = Math.min(Math.max(parseInt(query?.page, 10) || 1, 1), 50);
+
+    const filter = { archived: { $ne: true } };
+    if (status) filter.status = status;
+    if (q) {
+      const rx = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+      filter.$or = [{ name: rx }, { email: rx }, { reason: rx }];
+    }
+
+    const sortSpec = { newest: { createdAt: -1 }, oldest: { createdAt: 1 }, amount: { amount: -1 } }[sortKey];
+    const start = (page - 1) * limit;
+    const fetched = await this.requests.find(filter).sort(sortSpec).limit(start + limit + 1).toArray();
+    const docs = fetched.slice(start, start + limit);
+    await this.ensureIds(docs);
+
+    return {
+      items: await this.shapeMany(docs),
+      page,
+      hasMore: fetched.length > start + limit,
+      total: await this.requests.countDocuments(filter),
+      stats: await this.stats(),
+    };
+  }
+
+  // Adds the student's details + history next to each request (so the admin can decide)
+  async shapeMany(docs) {
+    if (docs.length === 0) return [];
+    const emails = [...new Set(docs.map((d) => d.email))];
+
+    const users = await this.users.find({ email: { $in: emails } }).toArray();
+    const completed = await this.sessions
+      .find({ status: 'completed', $or: [{ learnerEmail: { $in: emails } }, { teacherEmail: { $in: emails } }] })
+      .limit(2000)
+      .toArray();
+    const history = await this.requests.find({ email: { $in: emails } }).limit(1000).toArray();
+
+    return docs.map((r) => {
+      const user = users.find((u) => u.email === r.email);
+      const others = history.filter((h) => h.email === r.email && CreditRequestAdminService.docId(h) !== CreditRequestAdminService.docId(r));
+      const earlier = others.filter((h) => new Date(h.createdAt) < new Date(r.createdAt));
+      return {
+        id: CreditRequestAdminService.docId(r),
+        email: r.email,
+        name: user?.name ?? r.name ?? 'Student',
+        gender: user?.gender ?? '',
+        university: user?.university ?? '',
+        department: user?.department ?? '',
+        amount: r.amount,
+        grantedAmount: r.grantedAmount ?? null,
+        reason: r.reason ?? '',
+        status: r.status ?? 'pending',
+        source: r.source ?? 'student',
+        adminNote: r.adminNote ?? '',
+        declineReason: r.declineReason ?? '',
+        createdAt: r.createdAt,
+        respondedAt: r.respondedAt ?? null,
+        respondedByName: r.respondedByName ?? '',
+        student: {
+          exists: Boolean(user),
+          balance: Number(user?.credits ?? 0),
+          completedSessions: completed.filter((s) => s.learnerEmail === r.email || s.teacherEmail === r.email).length,
+          earlierRequests: earlier.length,
+          earlierApprovedCredits: earlier.filter((h) => h.status === 'approved').reduce((t, h) => t + Number(h.grantedAmount ?? h.amount ?? 0), 0),
+        },
+      };
+    });
+  }
+
+  // Numbers for the top of the page
+  async stats() {
+    const all = await this.requests.find({}).limit(3000).toArray();
+    const visible = all.filter((r) => !r.archived);
+    const sum = (list, pick) => list.reduce((t, r) => t + Number(pick(r) ?? 0), 0);
+    const granted = (r) => r.grantedAmount ?? r.amount;
+
+    const pending = visible.filter((r) => r.status === 'pending');
+    const approved = visible.filter((r) => r.status === 'approved');
+    const rejected = visible.filter((r) => r.status === 'rejected');
+
+    const weekAgo = Date.now() - 7 * 86400000;
+    const monthStart = new Date(Date.now() + 6 * 3600 * 1000).toISOString().slice(0, 7);
+    const approvedAll = all.filter((r) => r.status === 'approved'); // archived ones are real credits too
+    const at = (r) => new Date(r.respondedAt ?? r.createdAt).getTime();
+
+    const recent = visible
+      .filter((r) => r.status !== 'pending' && r.respondedAt)
+      .sort((a, b) => new Date(b.respondedAt) - new Date(a.respondedAt))
+      .slice(0, 6)
+      .map((r) => ({
+        id: CreditRequestAdminService.docId(r),
+        name: r.name ?? 'Student',
+        status: r.status,
+        amount: r.status === 'approved' ? granted(r) : r.amount,
+        at: r.respondedAt,
+        by: r.respondedByName ?? '',
+      }));
+
+    return {
+      total: visible.length,
+      pending: { count: pending.length, credits: sum(pending, (r) => r.amount) },
+      approved: { count: approved.length, credits: sum(approved, granted) },
+      rejected: { count: rejected.length },
+      grantedTotal: sum(approvedAll, granted),
+      grantedLast7Days: sum(approvedAll.filter((r) => at(r) >= weekAgo), granted),
+      grantedThisMonth: sum(approvedAll.filter((r) => new Date(at(r) + 6 * 3600 * 1000).toISOString().slice(0, 7) === monthStart), granted),
+      oldestPendingAt: pending.length ? pending.map((r) => r.createdAt).sort((a, b) => new Date(a) - new Date(b))[0] : null,
+      recent,
+    };
+  }
+
+  // ---------- approve / decline / reopen ----------
+  async performAction(adminEmail, requestId, actionName, body) {
+    const admin = await this.requireAdmin(adminEmail);
+    const action = CREDIT_ACTIONS[actionName];
+    if (!action) throw new HttpError(404, 'Unknown action.');
+
+    const request = await this.requests.findOne({ id: requestId });
+    if (!request) throw new HttpError(404, 'Request not found.');
+
+    action.checkStatus(request);
+    const previousStatus = request.status; // remembered, in case we must undo
+
+    const result = await action.apply({ request, body, admin, service: this });
+
+    // Save the new status ONLY if nobody changed it meanwhile (stops double payments)
+    const saved = await this.requests.updateOne(
+      { id: requestId, status: previousStatus },
+      { $set: { ...result.set, status: result.status, updatedAt: new Date() } }
+    );
+    if (!saved?.matchedCount) throw new HttpError(409, 'This request was just updated by someone else. Please refresh.');
+
+    if (result.afterSave) {
+      try {
+        await result.afterSave();
+      } catch (error) {
+        await this.requests.updateOne({ id: requestId }, { $set: { ...(result.revertSet ?? {}), status: previousStatus, updatedAt: new Date() } });
+        throw error;
+      }
+    }
+    for (const note of result.notify ?? []) await this.notify(note.to, note);
+
+    const [shaped] = await this.shapeMany([await this.requests.findOne({ id: requestId })]);
+    return shaped;
+  }
+
+  // ---------- delete ----------
+  async deleteRequest(adminEmail, requestId) {
+    await this.requireAdmin(adminEmail);
+    const request = await this.requests.findOne({ id: requestId });
+    if (!request) throw new HttpError(404, 'Request not found.');
+
+    if (request.status === 'approved') {
+      // keep the student's wallet history: just hide it from this list
+      await this.requests.updateOne({ id: requestId }, { $set: { archived: true, updatedAt: new Date() } });
+      return { id: requestId, archived: true };
+    }
+    await this.requests.deleteOne({ id: requestId });
+    return { id: requestId, archived: false };
+  }
+
+  // ---------- many at once ----------
+  async bulk(adminEmail, body = {}) {
+    await this.requireAdmin(adminEmail);
+    const action = body?.action;
+    if (!['approve', 'decline', 'delete'].includes(action)) throw new HttpError(400, 'Action must be approve, decline or delete.');
+
+    const ids = [...new Set(Array.isArray(body?.ids) ? body.ids.filter((id) => typeof id === 'string' && id) : [])];
+    if (ids.length === 0) throw new HttpError(400, 'Choose at least one request.');
+    if (ids.length > CreditRequestAdminService.MAX_BULK) {
+      throw new HttpError(400, `You can change at most ${CreditRequestAdminService.MAX_BULK} requests at once.`);
+    }
+
+    let done = 0;
+    const failed = [];
+    for (const id of ids) {
+      try {
+        if (action === 'delete') await this.deleteRequest(adminEmail, id);
+        else await this.performAction(adminEmail, id, action, { reason: body?.reason, note: body?.note }); // approve uses the asked amount
+        done += 1;
+      } catch (error) {
+        failed.push({ id, message: error?.message ?? 'Failed' });
+      }
+    }
+    return { done, failed };
+  }
+
+  // ---------- give credits without a request ----------
+  async grantDirect(adminEmail, body = {}) {
+    const admin = await this.requireAdmin(adminEmail);
+    const studentEmail = CreditAction.text(body?.studentEmail, 120).toLowerCase();
+    const amount = Number(body?.amount);
+    const note = CreditAction.text(body?.note);
+
+    if (!studentEmail.includes('@')) throw new HttpError(400, 'Please choose a student.');
+    if (!Number.isInteger(amount) || amount < 1 || amount > CreditAction.MAX_GRANT) {
+      throw new HttpError(400, `Amount must be a whole number from 1 to ${CreditAction.MAX_GRANT}.`);
+    }
+    if (note.length > 200) throw new HttpError(400, 'Note can be at most 200 characters.');
+
+    const student = await this.users.findOne({ email: studentEmail });
+    if (!student || student.role !== 'user' || student.status === 'suspended') throw new HttpError(404, 'That student is not available.');
+
+    await this.addCredits(studentEmail, amount);
+    const now = new Date();
+    const record = {
+      id: makeUuid(),
+      email: studentEmail,
+      name: student?.name ?? '',
+      amount,
+      grantedAmount: amount,
+      reason: note,
+      status: 'approved',
+      source: 'admin',
+      adminNote: note,
+      createdAt: now,
+      respondedAt: now,
+      respondedBy: admin.email,
+      respondedByName: admin?.name ?? 'Admin',
+      updatedAt: now,
+    };
+    try {
+      await this.requests.insertOne(record);
+    } catch (error) {
+      await this.addCredits(studentEmail, -amount); // could not save the record: take the credits back
+      throw error;
+    }
+
+    await this.notify(studentEmail, {
+      type: 'credit_approved',
+      title: 'Credits added',
+      message: `${admin?.name ?? 'The admin'} added ${amount} credits to your wallet.${note ? ` Note: ${note}` : ''}`,
+    });
+    const [shaped] = await this.shapeMany([record]);
+    return shaped;
+  }
+
+  // ---------- find a student for a direct grant ----------
+  async searchStudents(adminEmail, query = {}) {
+    await this.requireAdmin(adminEmail);
+    const q = CreditAction.text(query?.q, 40);
+    if (q.length < 2) return [];
+
+    const rx = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+    const docs = await this.users
+      .find(
+        { role: 'user', status: { $ne: 'suspended' }, $or: [{ name: rx }, { email: rx }, { university: rx }] },
+        { projection: { email: 1, name: 1, gender: 1, university: 1, credits: 1 } }
+      )
+      .limit(8)
+      .toArray();
+    return docs.map((d) => ({ email: d.email, name: d?.name ?? 'Student', gender: d?.gender ?? '', university: d?.university ?? '', credits: Number(d?.credits ?? 0) }));
+  }
+}
+
+
+// =====================================================================
+//  PART B — ROUTES  (inside run(), right after your sessions routes)
+// =====================================================================
+const creditDesk = new CreditRequestAdminService(usersCollection, sessionsCollection, creditRequestsCollection, notificationService);
+
+// GET /admin/credit-requests/:email?status=pending&q=lina&sort=newest&page=1
+app.get('/admin/credit-requests/:email', async (req, res) => {
+  try {
+    res.send(await creditDesk.list(getEmail(req), req?.query));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// GET /admin/credit-requests/:email/students?q=lina  -> students for a direct grant
+app.get('/admin/credit-requests/:email/students', async (req, res) => {
+  try {
+    res.send(await creditDesk.searchStudents(getEmail(req), req?.query));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// POST /admin/credit-requests/:email/grant  -> give credits without a request
+app.post('/admin/credit-requests/:email/grant', async (req, res) => {
+  try {
+    res.status(201).send(await creditDesk.grantDirect(getEmail(req), req?.body));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// POST /admin/credit-requests/:email/bulk  -> { action, ids, reason }
+app.post('/admin/credit-requests/:email/bulk', async (req, res) => {
+  try {
+    res.send(await creditDesk.bulk(getEmail(req), req?.body));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// PATCH /admin/credit-requests/:email/:requestId/:action  (approve | decline | reopen)
+app.patch('/admin/credit-requests/:email/:requestId/:action', async (req, res) => {
+  try {
+    res.send(await creditDesk.performAction(getEmail(req), req?.params?.requestId, req?.params?.action, req?.body));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// DELETE /admin/credit-requests/:email/:requestId
+app.delete('/admin/credit-requests/:email/:requestId', async (req, res) => {
+  try {
+    res.send(await creditDesk.deleteRequest(getEmail(req), req?.params?.requestId));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+
+// =====================================================================
+//  LEARN&SHARE — ADMIN MANAGE USERS PAGE  (BACKEND, copy-paste only)
+// =====================================================================
+//  Paste in 2 places:
+//    PART A -> classes: ABOVE run(), BELOW the credit desk classes
+//    PART B -> routes : INSIDE run(), right AFTER the credit desk routes
+//
+//  Needs things you already have:
+//    usersCollection, sessionsCollection, creditRequestsCollection,
+//    HttpError, getEmail, sendError, notificationService,
+//    CreditAction + creditDesk (from the credit desk backend file)
+//
+//  WHAT THE ADMIN CAN DO
+//    GET   /admin/users/:email                          list + stats (filters, search, sort, paging)
+//    GET   /admin/users/:email/:target/details          one user: profile, credit history, recent sessions
+//    PATCH /admin/users/:email/:target/suspend          suspend a user   { reason }
+//    PATCH /admin/users/:email/:target/reactivate       lift a suspension
+//    POST  /admin/users/:email/:target/credits          give credits     { amount, note }
+//    DELETE /admin/users/:email/:target                 delete a user    { confirmEmail }
+//    (":email" is the ADMIN's email, ":target" is the STUDENT's email.)
+//
+//  APPROVING CREDIT REQUESTS from this page uses the route you already have:
+//    PATCH /admin/credit-requests/:email/:requestId/approve   { amount, note }
+//  so the request status, the user's credits and the notification are
+//  updated by the same safe code (no double payment).
+//
+//  WHAT THE DATABASE GETS
+//    suspend    -> users: status "suspended", suspendedAt, suspendedBy, suspendReason
+//    reactivate -> users: status "active", suspension fields removed
+//    credits    -> users.credits goes up + a record in "creditRequests" (source "admin")
+//  Both suspend and reactivate send the student a notification.
+//
+//  RULES
+//    - only users with role "user" can be suspended (admins are protected)
+//    - a suspended user cannot receive a direct grant (the credit desk blocks it)
+//    - REMEMBER: your LOGIN / protected routes must also reject users whose
+//      status is "suspended", otherwise the suspension only changes the label.
+//
+//  OOP / SOLID:
+//    UserAdminService : ONLY database work for this page (reuses creditDesk for credits)
+//    Routes           : ONLY receive the request and send the answer
+// =====================================================================
+
+
+// =====================================================================
+//  PART A — CLASS  (above run(), below the credit desk classes)
+// =====================================================================
+class UserAdminService {
+  static MAX_PAGE_SIZE = 30;
+  static ESCAPE = /[.*+?^${}()|[\]\\]/g;
+
+  // desk = the CreditRequestAdminService object (it already knows the collections)
+  constructor(desk) {
+    this.desk = desk;
+    this.users = desk.users;
+    this.sessions = desk.sessions;
+    this.requests = desk.requests;
+    this.notifications = desk.notifier?.notifications; // the "notifications" collection
+  }
+
+  static email(value) {
+    return CreditAction.text(value, 120).toLowerCase();
+  }
+
+  // Emails of students who have a pending credit request.
+  // (Uses find, not distinct, because distinct can be rejected by Stable API strict mode.)
+  async pendingAskerEmails() {
+    const rows = await this.requests
+      .find({ status: 'pending', archived: { $ne: true } }, { projection: { email: 1, _id: 0 } })
+      .limit(3000)
+      .toArray();
+    return [...new Set(rows.map((r) => r.email))];
+  }
+
+  // ---------- list + stats ----------
+  async list(adminEmail, query = {}) {
+    await this.desk.requireAdmin(adminEmail);
+
+    const status = ['active', 'suspended'].includes(query?.status) ? query.status : '';
+    const q = CreditAction.text(query?.q, 40);
+    const sortKey = ['name', 'credits'].includes(query?.sort) ? query.sort : 'newest';
+    const limit = Math.min(Math.max(parseInt(query?.limit, 10) || 10, 1), UserAdminService.MAX_PAGE_SIZE);
+    const page = Math.min(Math.max(parseInt(query?.page, 10) || 1, 1), 100);
+
+    const filter = { role: 'user' };
+    if (status === 'suspended') filter.status = 'suspended';
+    if (status === 'active') filter.status = { $ne: 'suspended' };
+    if (q) {
+      const rx = new RegExp(q.replace(UserAdminService.ESCAPE, '\\$&'), 'i');
+      filter.$or = [{ name: rx }, { email: rx }, { university: rx }, { department: rx }];
+    }
+    // "only users who asked for credits"
+    if (query?.pending === 'true') {
+      filter.email = { $in: await this.pendingAskerEmails() };
+    }
+
+    const sortSpec = {
+      newest: { created_at: -1, _id: -1 }, // your register route saves "created_at"
+      name: { name: 1, _id: 1 },
+      credits: { credits: -1, _id: 1 },
+    }[sortKey];
+
+    const fetched = await this.users
+      .find(filter)
+      .sort(sortSpec)
+      .skip((page - 1) * limit)
+      .limit(limit + 1)
+      .toArray();
+    const docs = fetched.slice(0, limit);
+
+    return {
+      items: await this.shapeMany(docs),
+      page,
+      hasMore: fetched.length > limit,
+      total: await this.users.countDocuments(filter),
+      stats: await this.stats(),
+    };
+  }
+
+  // Adds pending credit requests + session count next to each user
+  async shapeMany(docs) {
+    if (docs.length === 0) return [];
+    const emails = docs.map((d) => d.email);
+
+    const pending = await this.requests.find({ email: { $in: emails }, status: 'pending', archived: { $ne: true } }).sort({ createdAt: 1 }).toArray();
+    await this.desk.ensureIds(pending);
+    const completed = await this.sessions
+      .find({ status: 'completed', $or: [{ learnerEmail: { $in: emails } }, { teacherEmail: { $in: emails } }] })
+      .limit(2000)
+      .toArray();
+
+    return docs.map((u) => ({
+      email: u.email,
+      name: u?.name ?? 'Student',
+      gender: u?.gender ?? '',
+      university: u?.university ?? '',
+      department: u?.department ?? '',
+      status: u?.status === 'suspended' ? 'suspended' : 'active',
+      credits: Number(u?.credits ?? 0),
+      createdAt: u?.created_at ?? u?.createdAt ?? null,
+      suspendedAt: u?.suspendedAt ?? null,
+      suspendedByName: u?.suspendedByName ?? '',
+      suspendReason: u?.suspendReason ?? '',
+      completedSessions: completed.filter((s) => s.learnerEmail === u.email || s.teacherEmail === u.email).length,
+      pendingRequests: pending
+        .filter((r) => r.email === u.email)
+        .map((r) => ({ id: r.id, amount: r.amount, reason: r.reason ?? '', createdAt: r.createdAt })),
+    }));
+  }
+
+  // Numbers for the top of the page
+  async stats() {
+    const base = { role: 'user' };
+    const total = await this.users.countDocuments(base);
+    const suspended = await this.users.countDocuments({ ...base, status: 'suspended' });
+    const sums = await this.users.aggregate([{ $match: base }, { $group: { _id: null, credits: { $sum: '$credits' } } }]).toArray();
+    const askers = await this.pendingAskerEmails();
+
+    return {
+      total,
+      active: total - suspended,
+      suspended,
+      creditsInCirculation: Number(sums?.[0]?.credits ?? 0),
+      withPendingRequests: askers.length,
+    };
+  }
+
+  async findStudent(targetEmail) {
+    const email = UserAdminService.email(targetEmail);
+    const user = await this.users.findOne({ email, role: 'user' });
+    if (!user) throw new HttpError(404, 'That student was not found.');
+    return user;
+  }
+
+  // ---------- one user in detail ----------
+  async details(adminEmail, targetEmail) {
+    await this.desk.requireAdmin(adminEmail);
+    const user = await this.findStudent(targetEmail);
+
+    const history = await this.requests.find({ email: user.email }).sort({ createdAt: -1 }).limit(10).toArray();
+    await this.desk.ensureIds(history);
+    const sessions = await this.sessions
+      .find({ $or: [{ learnerEmail: user.email }, { teacherEmail: user.email }] })
+      .sort({ date: -1 })
+      .limit(5)
+      .toArray();
+
+    const [shaped] = await this.shapeMany([user]);
+    return {
+      user: shaped,
+      credits: {
+        received: history.filter((h) => h.status === 'approved').reduce((t, h) => t + Number(h.grantedAmount ?? h.amount ?? 0), 0),
+        history: history.map((h) => ({
+          id: h.id,
+          status: h.status ?? 'pending',
+          amount: h.amount,
+          grantedAmount: h.grantedAmount ?? null,
+          source: h.source ?? 'student',
+          reason: h.reason ?? '',
+          createdAt: h.createdAt,
+        })),
+      },
+      sessions: sessions.map((s) => ({
+        id: s?.id ?? String(s?._id),
+        topic: s?.topic ?? '',
+        date: s?.date ?? '',
+        status: s?.status ?? '',
+        role: s.teacherEmail === user.email ? 'teacher' : 'learner',
+      })),
+    };
+  }
+
+  // ---------- suspend / reactivate ----------
+  async suspend(adminEmail, targetEmail, body = {}) {
+    const admin = await this.desk.requireAdmin(adminEmail);
+    const user = await this.findStudent(targetEmail);
+    if (user.status === 'suspended') throw new HttpError(409, 'This user is already suspended.');
+
+    const reason = CreditAction.text(body?.reason);
+    if (reason.length > 200) throw new HttpError(400, 'Reason can be at most 200 characters.');
+
+    await this.users.updateOne(
+      { email: user.email, role: 'user' },
+      { $set: { status: 'suspended', suspendedAt: new Date(), suspendedBy: admin.email, suspendedByName: admin?.name ?? 'Admin', suspendReason: reason } }
+    );
+    await this.desk.notify(user.email, {
+      type: 'account_suspended',
+      title: 'Account suspended',
+      message: `Your account was suspended by an admin.${reason ? ` Reason: ${reason}` : ''}`,
+    });
+    const [shaped] = await this.shapeMany([await this.users.findOne({ email: user.email })]);
+    return shaped;
+  }
+
+  async reactivate(adminEmail, targetEmail) {
+    await this.desk.requireAdmin(adminEmail);
+    const user = await this.findStudent(targetEmail);
+    if (user.status !== 'suspended') throw new HttpError(409, 'This user is not suspended.');
+
+    await this.users.updateOne(
+      { email: user.email, role: 'user' },
+      { $set: { status: 'active' }, $unset: { suspendedAt: '', suspendedBy: '', suspendedByName: '', suspendReason: '' } }
+    );
+    await this.desk.notify(user.email, {
+      type: 'account_reactivated',
+      title: 'Account active again',
+      message: 'Your account was reactivated. Welcome back!',
+    });
+    const [shaped] = await this.shapeMany([await this.users.findOne({ email: user.email })]);
+    return shaped;
+  }
+
+  // ---------- delete a user ----------
+  // body: { confirmEmail }  (must match the user's email, a guard against wrong clicks)
+  //
+  // What happens:
+  //   1) open sessions (pending / accepted) of this user are CANCELLED and the
+  //      other student is told
+  //   2) pending + declined credit requests are deleted; APPROVED ones are only
+  //      archived (so the credit history in other reports stays correct)
+  //   3) the user's notifications are deleted
+  //   4) the user document is deleted
+  // Completed sessions and reviews are KEPT, because other students' wallets
+  // and ratings depend on them.
+  async deleteUser(adminEmail, targetEmail, body = {}) {
+    const admin = await this.desk.requireAdmin(adminEmail);
+    const user = await this.findStudent(targetEmail); // admins can never be deleted
+
+    if (UserAdminService.email(body?.confirmEmail) !== user.email) {
+      throw new HttpError(400, 'Type the exact email of the user to confirm the deletion.');
+    }
+
+    // 1) cancel open sessions
+    const open = await this.sessions
+      .find({ status: { $in: ['pending', 'accepted'] }, $or: [{ learnerEmail: user.email }, { teacherEmail: user.email }] })
+      .limit(500)
+      .toArray();
+    const now = new Date();
+    for (const s of open) {
+      await this.sessions.updateOne(
+        { id: s.id, status: { $in: ['pending', 'accepted'] } },
+        {
+          $set: { status: 'cancelled', statusReason: 'The other student’s account was removed.', cancelledAt: now, updatedAt: now },
+          $push: { statusHistory: { status: 'cancelled', at: now, by: admin.email } },
+        }
+      );
+      const other = s.teacherEmail === user.email ? s.learnerEmail : s.teacherEmail;
+      await this.desk.notify(other, {
+        type: 'session_cancelled',
+        title: 'Session cancelled',
+        message: `Your "${s.topic}" session was cancelled because the other student’s account was removed.`,
+        sessionId: s.id,
+      });
+    }
+
+    // 2) credit requests
+    await this.requests.deleteMany({ email: user.email, status: { $in: ['pending', 'rejected'] } });
+    await this.requests.updateMany({ email: user.email, status: 'approved' }, { $set: { archived: true, updatedAt: now } });
+
+    // 3) notifications
+    if (this.notifications) await this.notifications.deleteMany({ to: user.email });
+
+    // 4) the account itself (role is checked again so an admin can never be removed)
+    const result = await this.users.deleteOne({ email: user.email, role: 'user' });
+    if (!result?.deletedCount) throw new HttpError(404, 'That student was not found.');
+
+    return { email: user.email, deleted: true, cancelledSessions: open.length };
+  }
+
+  // ---------- give credits (reuses the credit desk, so it is saved as an "admin" record) ----------
+  async giveCredits(adminEmail, targetEmail, body = {}) {
+    await this.desk.requireAdmin(adminEmail);
+    await this.findStudent(targetEmail);
+    return this.desk.grantDirect(adminEmail, { studentEmail: UserAdminService.email(targetEmail), amount: body?.amount, note: body?.note });
+  }
+}
+
+
+// =====================================================================
+//  PART B — ROUTES  (inside run(), right after the credit desk routes)
+// =====================================================================
+const userDesk = new UserAdminService(creditDesk);
+
+// GET /admin/users/:email?status=active&q=lina&sort=newest&page=1&pending=true
+app.get('/admin/users/:email', async (req, res) => {
+  try {
+    res.send(await userDesk.list(getEmail(req), req?.query));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// GET /admin/users/:email/:target/details
+app.get('/admin/users/:email/:target/details', async (req, res) => {
+  try {
+    res.send(await userDesk.details(getEmail(req), req?.params?.target));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// PATCH /admin/users/:email/:target/suspend   { reason }
+app.patch('/admin/users/:email/:target/suspend', async (req, res) => {
+  try {
+    res.send(await userDesk.suspend(getEmail(req), req?.params?.target, req?.body));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// PATCH /admin/users/:email/:target/reactivate
+app.patch('/admin/users/:email/:target/reactivate', async (req, res) => {
+  try {
+    res.send(await userDesk.reactivate(getEmail(req), req?.params?.target));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// POST /admin/users/:email/:target/credits   { amount, note }
+app.post('/admin/users/:email/:target/credits', async (req, res) => {
+  try {
+    res.status(201).send(await userDesk.giveCredits(getEmail(req), req?.params?.target, req?.body));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// DELETE /admin/users/:email/:target   { confirmEmail }
+app.delete('/admin/users/:email/:target', async (req, res) => {
+  try {
+    res.send(await userDesk.deleteUser(getEmail(req), req?.params?.target, req?.body));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+
+// =====================================================================
+//  LEARN&SHARE — ADMIN MANAGE SESSIONS PAGE  (BACKEND, copy-paste only)
+// =====================================================================
+//  Paste in 2 places:
+//    PART A -> class : ABOVE run(), BELOW the sessions + credit desk classes
+//    PART B -> routes: INSIDE run(), right AFTER the manage-users routes
+//
+//  Needs things you already have:
+//    sessionsCollection, usersCollection, HttpError, getEmail, sendError, makeUuid,
+//    SessionTime, SessionValidator, CreditAction, creditDesk, sessionService
+//
+//  WHAT THE ADMIN CAN DO
+//    GET    /admin/sessions/:email                       list + stats (filters, search, sort, paging)
+//    GET    /admin/sessions/:email/:sessionId            one session with its full history
+//    PATCH  /admin/sessions/:email/:sessionId            EDIT: date, time, duration, mode, meeting info
+//    PATCH  /admin/sessions/:email/:sessionId/:action    cancel | complete | reopen
+//    DELETE /admin/sessions/:email/:sessionId            delete a session
+//    POST   /admin/sessions/:email/bulk                  cancel / delete many  { action, ids, reason }
+//    (":email" is the ADMIN's email.)
+//
+//  RULES
+//    EDIT      only pending / accepted sessions. The new time must not be in the
+//              past. For an accepted session both students must be free and a
+//              meeting link or place is required. Both students are notified.
+//    CANCEL    pending / accepted -> cancelled (reason is shown to both students).
+//    COMPLETE  accepted -> completed. Credits move exactly like a normal
+//              completion: learner -5, teacher +10 (undone if it fails).
+//              The admin may complete a session before its start time.
+//    REOPEN    rejected / cancelled -> pending (only for a future time, and the
+//              learner must still have 5 available credits).
+//    DELETE    pending / accepted / rejected / cancelled are deleted for good.
+//              COMPLETED sessions are only ARCHIVED (hidden from this list),
+//              because wallets, reviews and ratings are built from them.
+//    Every change is written to statusHistory and both students get a
+//    notification.
+//
+//  "NEEDS ATTENTION" = an accepted or pending session whose date is already
+//  in the past (it was never completed / never answered).
+//
+//  NEW NOTIFICATION TYPES used here: "session_updated", "session_removed".
+//  Add them to NotificationCenterService.TYPES if you want filter chips for them.
+//
+//  OOP / SOLID:
+//    SessionAdminService : ONLY database work for this page (reuses sessionService
+//                          for conflict checks and credit transfers)
+//    Routes              : ONLY receive the request and send the answer
+// =====================================================================
+
+
+// =====================================================================
+//  PART A — CLASS  (above run())
+// =====================================================================
+class SessionAdminService {
+  static STATUSES = ['pending', 'accepted', 'completed', 'rejected', 'cancelled'];
+  static MAX_PAGE_SIZE = 30;
+  static MAX_BULK = 50;
+
+  // desk = CreditRequestAdminService (admin check + notify), engine = SessionService
+  constructor(desk, engine) {
+    this.desk = desk;
+    this.engine = engine;
+    this.users = desk.users;
+    this.sessions = desk.sessions;
+  }
+
+  static text(value, max = 200) {
+    return CreditAction.text(value, max);
+  }
+
+  // today's date in Bangladesh, "YYYY-MM-DD"
+  static today() {
+    return SessionTime.todayBD();
+  }
+
+  // Needs-attention filter (database form)
+  static attentionFilter() {
+    const today = SessionAdminService.today();
+    return { $or: [{ status: 'accepted', date: { $lt: today } }, { status: 'pending', date: { $lt: today } }] };
+  }
+
+  // Needs-attention flags (same rule, in code)
+  static flagsOf(s) {
+    const past = String(s?.date ?? '') < SessionAdminService.today();
+    if (s?.status === 'accepted' && past) return ['not_completed'];
+    if (s?.status === 'pending' && past) return ['expired_request'];
+    return [];
+  }
+
+  shape(s) {
+    const start = SessionTime.toStart(s.date, s.startTime);
+    return {
+      id: s.id,
+      topic: s.topic ?? '',
+      objectives: s.objectives ?? '',
+      date: s.date,
+      startTime: s.startTime,
+      durationMinutes: s.durationMinutes ?? 60,
+      mode: s.mode ?? 'Online',
+      status: s.status,
+      statusReason: s.statusReason ?? '',
+      meeting: s.meeting ?? null,
+      withinAvailability: s.withinAvailability ?? null,
+      creditCost: s.creditCost ?? SessionValidator.CREDIT_COST,
+      creditReward: s.creditReward ?? SessionValidator.CREDIT_REWARD,
+      settled: Boolean(s.settled),
+      teacher: { email: s.teacherEmail, name: s.teacherName ?? 'Student', gender: s.teacherGender ?? '' },
+      learner: { email: s.learnerEmail, name: s.learnerName ?? 'Student', gender: s.learnerGender ?? '' },
+      flags: SessionAdminService.flagsOf(s),
+      startAt: Number.isNaN(start.getTime()) ? null : start.toISOString(),
+      createdAt: s.createdAt ?? null,
+      updatedAt: s.updatedAt ?? null,
+    };
+  }
+
+  async find(sessionId) {
+    const session = await this.sessions.findOne({ id: sessionId, archived: { $ne: true } });
+    if (!session) throw new HttpError(404, 'Session not found.');
+    return session;
+  }
+
+  // tells both students about a change
+  async tellBoth(session, note) {
+    for (const to of [session.teacherEmail, session.learnerEmail]) {
+      await this.desk.notify(to, { ...note, sessionId: session.id });
+    }
+  }
+
+  // ---------- list + stats ----------
+  async list(adminEmail, query = {}) {
+    await this.desk.requireAdmin(adminEmail);
+
+    const status = SessionAdminService.STATUSES.includes(query?.status) ? query.status : '';
+    const q = SessionAdminService.text(query?.q, 40);
+    const sortKey = ['soonest', 'oldest'].includes(query?.sort) ? query.sort : 'newest';
+    const limit = Math.min(Math.max(parseInt(query?.limit, 10) || 10, 1), SessionAdminService.MAX_PAGE_SIZE);
+    const page = Math.min(Math.max(parseInt(query?.page, 10) || 1, 1), 100);
+
+    const and = [{ archived: { $ne: true } }];
+    if (status) and.push({ status });
+    if (query?.attention === 'true') and.push(SessionAdminService.attentionFilter());
+    if (q) {
+      const rx = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+      and.push({ $or: [{ topic: rx }, { learnerName: rx }, { teacherName: rx }, { learnerEmail: rx }, { teacherEmail: rx }] });
+    }
+    const filter = { $and: and };
+
+    const sortSpec = {
+      newest: { createdAt: -1, _id: -1 },
+      soonest: { date: 1, startTime: 1, _id: 1 },
+      oldest: { createdAt: 1, _id: 1 },
+    }[sortKey];
+
+    const fetched = await this.sessions
+      .find(filter)
+      .sort(sortSpec)
+      .skip((page - 1) * limit)
+      .limit(limit + 1)
+      .toArray();
+
+    return {
+      items: fetched.slice(0, limit).map((s) => this.shape(s)),
+      page,
+      hasMore: fetched.length > limit,
+      total: await this.sessions.countDocuments(filter),
+      stats: await this.stats(),
+    };
+  }
+
+  async stats() {
+    const live = { archived: { $ne: true } };
+    const count = (extra = {}) => this.sessions.countDocuments({ ...live, ...extra });
+    const today = SessionAdminService.today();
+    const weekEnd = new Date(Date.now() + 6 * 3600 * 1000 + 7 * 86400000).toISOString().slice(0, 10);
+
+    return {
+      total: await count(),
+      pending: await count({ status: 'pending' }),
+      accepted: await count({ status: 'accepted' }),
+      completed: await count({ status: 'completed' }),
+      cancelled: await count({ status: 'cancelled' }),
+      rejected: await count({ status: 'rejected' }),
+      attention: await count(SessionAdminService.attentionFilter()),
+      upcomingWeek: await count({ status: 'accepted', date: { $gte: today, $lte: weekEnd } }),
+    };
+  }
+
+  // ---------- one session in detail ----------
+  async details(adminEmail, sessionId) {
+    await this.desk.requireAdmin(adminEmail);
+    const session = await this.find(sessionId);
+
+    const people = await this.users
+      .find({ email: { $in: [session.teacherEmail, session.learnerEmail] } }, { projection: { email: 1, credits: 1 } })
+      .toArray();
+    const balance = (email) => Number(people.find((p) => p.email === email)?.credits ?? 0);
+
+    return {
+      ...this.shape(session),
+      teacherBalance: balance(session.teacherEmail),
+      learnerBalance: balance(session.learnerEmail),
+      requested: session.requested ?? null,
+      history: (session.statusHistory ?? []).map((h) => ({ status: h.status, at: h.at, by: h.by, note: h.note ?? '' })),
+    };
+  }
+
+  // ---------- edit (change / manipulate the session) ----------
+  async edit(adminEmail, sessionId, body = {}) {
+    const admin = await this.desk.requireAdmin(adminEmail);
+    const session = await this.find(sessionId);
+    if (!['pending', 'accepted'].includes(session.status)) {
+      throw new HttpError(409, `A ${session.status} session cannot be edited.`);
+    }
+
+    const errors = [];
+    const date = SessionValidator.text(body?.date) || session.date;
+    const startTime = SessionValidator.text(body?.startTime) || session.startTime;
+    const durationMinutes = Number(body?.durationMinutes ?? session.durationMinutes);
+    const mode = SessionValidator.text(body?.mode) || session.mode;
+
+    if (!SessionValidator.MODES.includes(mode)) errors.push('Mode must be Online or In-person.');
+    SessionValidator.checkSchedule({ date, startTime, durationMinutes }, errors, 0);
+
+    const link = SessionValidator.cleanLink(body?.meetingLink ?? session.meeting?.link, 'Meeting link', errors);
+    const location = SessionValidator.text(body?.meetingLocation ?? session.meeting?.location);
+    const note = SessionValidator.text(body?.meetingNote ?? session.meeting?.note);
+    if (location.length > 120) errors.push('Meeting place can be at most 120 characters.');
+    if (note.length > 200) errors.push('Meeting note can be at most 200 characters.');
+    if (session.status === 'accepted' && !link && !location) errors.push('An accepted session needs a meeting link or a meeting place.');
+    if (errors.length > 0) throw new HttpError(400, errors.join(' '));
+
+    const timeChanged = date !== session.date || startTime !== session.startTime || durationMinutes !== session.durationMinutes;
+    const meetingChanged = link !== (session.meeting?.link ?? '') || location !== (session.meeting?.location ?? '') || note !== (session.meeting?.note ?? '');
+    if (!timeChanged && mode === session.mode && !meetingChanged) throw new HttpError(400, 'Nothing was changed.');
+
+    // both students must be free (only matters for accepted sessions)
+    if (session.status === 'accepted' && timeChanged) {
+      for (const who of [session.teacherEmail, session.learnerEmail]) {
+        if (await this.engine.findConflict(who, date, startTime, durationMinutes, session.id)) {
+          const name = who === session.teacherEmail ? session.teacherName : session.learnerName;
+          throw new HttpError(409, `${name} already has another session at that time.`);
+        }
+      }
+    }
+
+    const now = new Date();
+    const hasMeeting = Boolean(link || location || note);
+    await this.sessions.updateOne(
+      { id: sessionId, status: session.status },
+      {
+        $set: {
+          date,
+          startTime,
+          durationMinutes,
+          mode,
+          meeting: hasMeeting ? { link, location, note } : null,
+          updatedAt: now,
+          lastEditedBy: admin.email,
+        },
+        $push: { statusHistory: { status: session.status, at: now, by: admin.email, note: 'Edited by admin' } },
+      }
+    );
+
+    await this.tellBoth(session, {
+      type: 'session_updated',
+      title: 'Session updated',
+      message: `An admin updated your "${session.topic}" session${timeChanged ? `: now ${date} at ${startTime}` : ''}${mode !== session.mode ? ` (${mode})` : ''}. Open it to see the details.`,
+    });
+    return this.shape(await this.sessions.findOne({ id: sessionId }));
+  }
+
+  // ---------- cancel / complete / reopen ----------
+  async performAction(adminEmail, sessionId, actionName, body = {}) {
+    const admin = await this.desk.requireAdmin(adminEmail);
+    if (!['cancel', 'complete', 'reopen'].includes(actionName)) throw new HttpError(404, 'Unknown action.');
+    const session = await this.find(sessionId);
+
+    const reason = SessionAdminService.text(body?.reason ?? body?.note);
+    if (reason.length > 200) throw new HttpError(400, 'Reason can be at most 200 characters.');
+
+    const now = new Date();
+    let status;
+    let set;
+    let afterSave = null;
+    let note;
+
+    if (actionName === 'cancel') {
+      if (!['pending', 'accepted'].includes(session.status)) throw new HttpError(409, `This session is already ${session.status}.`);
+      status = 'cancelled';
+      set = { statusReason: reason, cancelledAt: now };
+      note = {
+        type: 'session_cancelled',
+        title: 'Session cancelled',
+        message: `An admin cancelled your "${session.topic}" session.${reason ? ` Reason: ${reason}` : ''}`,
+      };
+    } else if (actionName === 'complete') {
+      if (session.status !== 'accepted') throw new HttpError(409, 'Only an accepted session can be completed.');
+      status = 'completed';
+      set = { completedAt: now, settled: true, statusReason: reason };
+      afterSave = () => this.engine.transferCredits(session); // learner -cost, teacher +reward
+      note = {
+        type: 'session_completed',
+        title: 'Session completed',
+        message: `An admin marked your "${session.topic}" session as completed. The learner paid ${session.creditCost} credits and the teacher earned ${session.creditReward}.`,
+      };
+    } else {
+      if (!['rejected', 'cancelled'].includes(session.status)) throw new HttpError(409, 'Only a declined or cancelled session can be reopened.');
+      if (SessionTime.toStart(session.date, session.startTime).getTime() <= Date.now()) {
+        throw new HttpError(400, 'The time of this session has passed, so it cannot be reopened. Ask the student to send a new request.');
+      }
+      const learner = await this.users.findOne({ email: session.learnerEmail });
+      if (!learner) throw new HttpError(404, 'The learner account no longer exists.');
+      const credits = await this.engine.creditSummary(learner);
+      if (credits.available < SessionValidator.CREDIT_COST) {
+        throw new HttpError(400, `${session.learnerName} has only ${Math.max(credits.available, 0)} available credits (5 are needed).`);
+      }
+      status = 'pending';
+      set = { statusReason: '', cancelledAt: null };
+      note = {
+        type: 'session_requested',
+        title: 'Session reopened',
+        message: `An admin reopened the "${session.topic}" session. It is waiting for the teacher's reply again.`,
+      };
+    }
+
+    // save only if nobody changed the status meanwhile
+    const saved = await this.sessions.updateOne(
+      { id: sessionId, status: session.status },
+      {
+        $set: { ...set, status, updatedAt: now },
+        $push: { statusHistory: { status, at: now, by: admin.email, note: 'Changed by admin' } },
+      }
+    );
+    if (!saved?.matchedCount) throw new HttpError(409, 'This session was just updated. Please refresh and try again.');
+
+    if (afterSave) {
+      try {
+        await afterSave();
+      } catch (error) {
+        await this.sessions.updateOne(
+          { id: sessionId },
+          { $set: { status: session.status, settled: false, updatedAt: new Date() }, $pop: { statusHistory: 1 } }
+        );
+        throw error;
+      }
+    }
+
+    await this.tellBoth(session, note);
+    return this.shape(await this.sessions.findOne({ id: sessionId }));
+  }
+
+  // ---------- delete ----------
+  async remove(adminEmail, sessionId) {
+    const admin = await this.desk.requireAdmin(adminEmail);
+    const session = await this.find(sessionId);
+
+    if (session.status === 'completed') {
+      // wallets, reviews and ratings are built from completed sessions: only hide it
+      await this.sessions.updateOne({ id: sessionId }, { $set: { archived: true, archivedBy: admin.email, updatedAt: new Date() } });
+      return { id: sessionId, archived: true };
+    }
+
+    await this.sessions.deleteOne({ id: sessionId });
+    if (['pending', 'accepted'].includes(session.status)) {
+      await this.tellBoth(session, {
+        type: 'session_removed',
+        title: 'Session removed',
+        message: `An admin removed your "${session.topic}" session on ${session.date}.`,
+      });
+    }
+    return { id: sessionId, archived: false };
+  }
+
+  // ---------- many at once ----------
+  async bulk(adminEmail, body = {}) {
+    await this.desk.requireAdmin(adminEmail);
+    const action = body?.action;
+    if (!['cancel', 'delete'].includes(action)) throw new HttpError(400, 'Action must be cancel or delete.');
+
+    const ids = [...new Set(Array.isArray(body?.ids) ? body.ids.filter((id) => typeof id === 'string' && id) : [])];
+    if (ids.length === 0) throw new HttpError(400, 'Choose at least one session.');
+    if (ids.length > SessionAdminService.MAX_BULK) {
+      throw new HttpError(400, `You can change at most ${SessionAdminService.MAX_BULK} sessions at once.`);
+    }
+
+    let done = 0;
+    const failed = [];
+    for (const id of ids) {
+      try {
+        if (action === 'delete') await this.remove(adminEmail, id);
+        else await this.performAction(adminEmail, id, 'cancel', { reason: body?.reason });
+        done += 1;
+      } catch (error) {
+        failed.push({ id, message: error?.message ?? 'Failed' });
+      }
+    }
+    return { done, failed };
+  }
+}
+
+
+// =====================================================================
+//  PART B — ROUTES  (inside run(), after the manage-users routes)
+// =====================================================================
+const sessionDesk = new SessionAdminService(creditDesk, sessionService);
+
+// GET /admin/sessions/:email?status=pending&q=react&sort=newest&page=1&attention=true
+app.get('/admin/sessions/:email', async (req, res) => {
+  try {
+    res.send(await sessionDesk.list(getEmail(req), req?.query));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// POST /admin/sessions/:email/bulk   { action: "cancel" | "delete", ids, reason }
+app.post('/admin/sessions/:email/bulk', async (req, res) => {
+  try {
+    res.send(await sessionDesk.bulk(getEmail(req), req?.body));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// GET /admin/sessions/:email/:sessionId
+app.get('/admin/sessions/:email/:sessionId', async (req, res) => {
+  try {
+    res.send(await sessionDesk.details(getEmail(req), req?.params?.sessionId));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// PATCH /admin/sessions/:email/:sessionId   { date, startTime, durationMinutes, mode, meetingLink, meetingLocation, meetingNote }
+app.patch('/admin/sessions/:email/:sessionId', async (req, res) => {
+  try {
+    res.send(await sessionDesk.edit(getEmail(req), req?.params?.sessionId, req?.body));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// PATCH /admin/sessions/:email/:sessionId/:action   (cancel | complete | reopen)  { reason }
+app.patch('/admin/sessions/:email/:sessionId/:action', async (req, res) => {
+  try {
+    res.send(await sessionDesk.performAction(getEmail(req), req?.params?.sessionId, req?.params?.action, req?.body));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
+// DELETE /admin/sessions/:email/:sessionId
+app.delete('/admin/sessions/:email/:sessionId', async (req, res) => {
+  try {
+    res.send(await sessionDesk.remove(getEmail(req), req?.params?.sessionId));
+  } catch (error) {
+    sendError(res, error);
+  }
+});
+
     // =================================================================
     //  SERVER START
     // =================================================================
